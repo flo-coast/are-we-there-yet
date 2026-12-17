@@ -7,6 +7,9 @@
 #   gw2-distance [summary]     overall, today, mounts, game modes, speeds, characters
 #   gw2-distance chars|maps|speeds|records|estimate [--now]|live
 #   gw2-distance waypoints     waypoint uses, teleported distance, estimated costs
+#   gw2-distance travel        every teleport by kind: waypoints, passes/portals/tomes, home instance, borders
+#   gw2-distance mounts        mount-ups, ride times, swaps, mid-air dismounts
+#   gw2-distance days          per-day averages, top days, weekdays, time of day, streaks, sessions
 #   gw2-distance falls         falls by height, landings, deaths after a fall
 #   gw2-distance heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
 #   gw2-distance probe         live view of the glide/swim detection, for tuning [detect] in config.toml
@@ -319,6 +322,11 @@ class Collector:
             pass
         self.seen = None                    # (char, map, map_type, pos, t) of the last raw sample
         self.fall = None                    # running fall: {top, t, char, map}
+        self.sess_rec = None                # current entry of st["sessions"]
+        self.ride = None                    # (mount, since)
+        self.dismount_t = -99.0
+        self.hopbuf = collections.deque()
+        self.hop = None
         self.fall_watch = None              # after a landing: {pos, rec, t}; a respawn while still = death
 
     @staticmethod
@@ -454,6 +462,8 @@ class Collector:
                 c["commander"] += d
             self.stretch += d
             self.session["m"] += d
+            if self.sess_rec:
+                self.sess_rec["m"] = round(self.sess_rec["m"] + d, 1)
             hk = heat_kind(s["mount"])
             cell = f"{int(s['pos'][0] // CELL)},{int(s['pos'][2] // CELL)}"
             cells = self.heat.setdefault(mid, {}).setdefault(hk, {})
@@ -479,7 +489,15 @@ class Collector:
             rec["session"] = {"m": round(self.session["m"], 1), "char": s["char"], "when": now_iso()}
         return d / gap
 
+    def air_dismount(self, raw, t):
+        if 0 <= t - self.dismount_t < 2.5:
+            c = self.st["chars"][raw["char"]]
+            c["air_dismounts"] = c.get("air_dismounts", 0) + 1
+            self.dismount_t = -99.0
+
     def track_fall(self, state, raw, t):
+        if state == "glide":
+            self.air_dismount(raw, t)
         """falls from the booked samples: start at 6 m/s down, end on ground, in water, or caught by wings/mount"""
         recent = [x for x in self.history if x[0] >= t - 0.4]
         vz = 0.0
@@ -493,6 +511,7 @@ class Collector:
             if state == "foot" and vz < -FALL_START:
                 top = max(x[1]["pos"][1] for x in self.history if x[0] >= t - 3)   # where the drop began
                 self.fall = {"top": top, "t": t, "char": raw["char"], "map": raw["map_id"], "low": y}
+                self.air_dismount(raw, t)
             return
         f["low"] = min(f["low"], y)
         if state == "foot" and vz < -5.0:
@@ -509,9 +528,90 @@ class Collector:
         if how == "ground" and not rec["no_damage"]:
             self.fall_watch = {"pos": raw["pos"], "rec": rec, "t": t, "moved": False}
 
+    def note_activity(self, s, t, old):
+        """play time per day and hour, sessions, mount-ups, ride times, from the raw samples"""
+        c = self.st["chars"].get(s["char"])
+        if c is None:
+            c = self.st["chars"][s["char"]] = new_char(s["prof"])
+        fresh = not old or old[0] != s["char"] or t - old[4] > 180
+        gap = 0.0 if fresh else min(t - old[4], 1.0)
+        now = dt.datetime.now()
+        day = self.st.setdefault("daily", {}).setdefault(now.date().isoformat(), {"s": 0.0, "ups": 0, "chars": []})
+        day["s"] = round(day["s"] + gap, 1)
+        if s["char"] not in day["chars"]:
+            day["chars"].append(s["char"])
+        hours_ = self.st.setdefault("hours", {})
+        hours_[str(now.hour)] = round(hours_.get(str(now.hour), 0.0) + gap, 1)
+        if s["combat"]:
+            c["combat_s"] = round(c.get("combat_s", 0.0) + gap, 1)
+        if fresh or not self.sess_rec:
+            self.sess_rec = {"start": now_iso(), "end": now_iso(), "char": s["char"], "s": 0.0, "m": 0.0,
+                             "maps": []}
+            self.st.setdefault("sessions", []).append(self.sess_rec)
+            self.ride = None
+        r = self.sess_rec
+        r["end"], r["s"] = now_iso(), round(r["s"] + gap, 1)
+        if str(s["map_id"]) not in r["maps"]:
+            r["maps"].append(str(s["map_id"]))
+        seen_maps = c.setdefault("maps_seen", [])
+        if str(s["map_id"]) not in seen_maps:
+            seen_maps.append(str(s["map_id"]))
+        self.detect_hop(s, t, fresh, c, day)
+        m = s["mount"]
+        prev = self.ride[0] if self.ride else "foot"
+        if m != prev:
+            rides = c.setdefault("rides", {})
+            if prev != "foot":                  # a ride ended: count, time, longest
+                rr = rides.setdefault(prev, {"n": 0, "s": 0.0, "max": 0.0})
+                dur = t - self.ride[1]
+                rr["n"] += 1
+                rr["s"] = round(rr["s"] + dur, 1)
+                rr["max"] = round(max(rr["max"], dur), 1)
+            if prev != "foot" and m != "foot":
+                c["swaps"] = c.get("swaps", 0) + 1
+            if m != "foot":
+                c.setdefault("ups", {})[m] = c.get("ups", {}).get(m, 0) + 1
+                day["ups"] += 1
+            else:
+                self.dismount_t = t
+            self.ride = (m, t) if m != "foot" else None
+
+    def detect_hop(self, s, t, fresh, c, day):
+        """jumps: a rise from level that peaks and comes down again (foot 0.6-3.5 m, mounts up to 40 m)"""
+        hb = self.hopbuf
+        if fresh or (hb and (hb[-1][2] != s["map_id"] or math.dist(hb[-1][1], s["pos"]) > 25)):
+            hb.clear()
+            self.hop = None
+        hb.append((t, s["pos"], s["map_id"]))
+        while hb and t - hb[0][0] > 0.7:
+            hb.popleft()
+        y = s["pos"][1]
+        h = self.hop
+        if h:
+            h["apex"] = max(h["apex"], y)
+            limit = 3.5 if h["mount"] == "foot" else 40.0
+            if s["mount"] != h["mount"] or t - h["t"] > 4 or h["apex"] - h["y0"] > limit:
+                self.hop = None
+            elif y < h["apex"] - 0.5:
+                if h["apex"] - h["y0"] >= 0.6:
+                    c.setdefault("hops", {})[h["mount"]] = c.get("hops", {}).get(h["mount"], 0) + 1
+                    day["hops"] = day.get("hops", 0) + 1
+                self.hop = None
+            return
+        old = [x for x in hb if t - x[0] >= 0.25]
+        mid = [x for x in hb if 0.1 <= t - x[0] < 0.25]
+        if not old or not mid:
+            return
+        before = (mid[-1][1][1] - old[0][1][1]) / max(mid[-1][0] - old[0][0], 0.05)
+        now_v = (y - mid[-1][1][1]) / max(t - mid[-1][0], 0.05)
+        lvl = surface(self.water, s["map_id"], s["pos"][0], s["pos"][2])
+        if before <= 0.8 and now_v > 2.5 and (lvl is None or y > lvl - 0.5):
+            self.hop = {"t": t, "y0": mid[-1][1][1], "apex": y, "mount": s["mount"]}
+
     def note_jump(self, s, t):
         """log map changes and in-map jumps; `waypoints` decides later which of them were waypoints"""
         old, self.seen = self.seen, (s["char"], s["map_id"], s["map_type"], s["pos"], t)
+        self.note_activity(s, t, old)
         w = self.fall_watch
         if w:
             if s["char"] != w["rec"]["char"] or t - w["t"] > 900:
@@ -1098,56 +1198,104 @@ def coins(c):
     return (f"{g}g " if g else "") + (f"{s_}s " if g or s_ else "") + f"{cu}c"
 
 
-def resolve_jumps(st):
-    """[{when, char, wp, map, metres, cost}] for jumps that landed on a waypoint (cached per jump)"""
-    cache_p = f"{CACHE}/jumps.json"
+HOMES = {"1596"}                    # home instances; more in config.toml [travel] homes = [ids]
+EDGE = 80.0                         # metres from a map's edge = walked through the border
+
+
+def homes():
+    h = set(HOMES)
+    try:
+        h |= {str(m) for m in tomllib.load(open(CONFIGS[0], "rb")).get("travel", {}).get("homes", [])}
+    except (OSError, ValueError):
+        pass
+    return h
+
+
+def edge_dist(info, x, z):
+    """metres from the nearest edge of the map's rectangle"""
+    (mx0, my0), (mx1, my1) = info["map_rect"]
+    xi, zi = x / INCH, z / INCH
+    return min(xi - mx0, mx1 - xi, zi - my0, my1 - zi) * INCH
+
+
+def classify_jump(j, home):
+    """{kind, dest, map, metres, inches, free} for one logged jump"""
+    fm, tm = str(j["from"][0]), str(j["to"][0])
+    fi, ti = map_info(fm), map_info(tm)
+    tc = to_continent(ti, j["to"][1], j["to"][3])
+    per_unit = (ti["map_rect"][1][0] - ti["map_rect"][0][0]) / (ti["continent_rect"][1][0] - ti["continent_rect"][0][0])
+    same_cont = fi["continent_id"] == ti["continent_id"]
+    inches = math.dist(to_continent(fi, j["from"][1], j["from"][3]), tc) * per_unit if same_cont else None
+    near = None
+    if ti.get("type") != "Instance":
+        try:
+            near = min(((math.dist(tc, c) * per_unit * INCH, n) for n, c in map_waypoints(tm)), default=None)
+        except Exception:
+            near = None
+    out = {"map": ti.get("name", ""), "inches": round(inches) if inches is not None else None,
+           "metres": round(inches * INCH, 1) if inches is not None else None, "free": False, "dest": ti.get("name", "")}
+    if fm == tm and j["gap"] < 1.0:
+        out["kind"] = "skill teleport"                       # blink, portal, shadowstep: no loading screen
+        out["dest"] = "same map"
+    elif tm in home:
+        out["kind"] = "home instance"
+    elif fm in home:
+        out["kind"] = "back from home"
+    elif near and near[0] <= WP_RADIUS:
+        out["kind"], out["dest"] = "waypoint", near[1]
+        out["free"] = ti["continent_id"] == 2 or ti.get("type") in (
+            "Pvp", "GvG", "BlueHome", "RedHome", "GreenHome", "Center", "EdgeOfTheMists")
+    elif fm != tm and edge_dist(fi, j["from"][1], j["from"][3]) < EDGE and edge_dist(ti, j["to"][1], j["to"][3]) < EDGE:
+        out["kind"] = "map portal"
+        out["dest"] = f"{fi.get('name', fm)} → {ti.get('name', tm)}"
+    elif ti.get("type") == "Instance":
+        out["kind"] = "instance"                              # story, guild hall, fractal, raid...
+    elif fm != tm:
+        out["kind"] = "pass, portal or tome"                  # Lily of the Elon, Mistlock, portal scrolls...
+    else:
+        out["kind"] = "other teleport"                        # respawn away from waypoints, checkpoints
+        out["dest"] = "same map"
+    return out
+
+
+def resolve_jumps(st, kinds=None):
+    """all logged jumps with their kind, cost and distance (cached per jump)"""
+    cache_p = f"{CACHE}/jumps2.json"
     try:
         cache = json.load(open(cache_p))
     except (OSError, ValueError):
         cache = {}
-    out, dirty = [], False
+    home, out, dirty = homes(), [], False
     for j in st.get("jumps", []):
         key = f"{j['when']}|{j['char']}|{j['to']}"
         if key not in cache:
             try:
-                fi, ti = map_info(j["from"][0]), map_info(j["to"][0])
-                tc = to_continent(ti, j["to"][1], j["to"][3])
-                near = min(((math.dist(tc, c), n) for n, c in map_waypoints(j["to"][0])), default=None)
-                per_unit = (ti["map_rect"][1][0] - ti["map_rect"][0][0]) / \
-                           (ti["continent_rect"][1][0] - ti["continent_rect"][0][0])   # inches per continent unit
-                if not near or near[0] * per_unit * INCH > WP_RADIUS or fi["continent_id"] != ti["continent_id"]:
-                    cache[key] = None
-                else:
-                    fc = to_continent(fi, j["from"][1], j["from"][3])
-                    inches = math.dist(fc, tc) * per_unit
-                    free = ti["continent_id"] == 2 or ti.get("type") in (
-                        "Pvp", "GvG", "BlueHome", "RedHome", "GreenHome", "Center", "EdgeOfTheMists")
-                    cache[key] = {"wp": near[1], "map": ti.get("name", ""), "metres": round(inches * INCH, 1),
-                                  "inches": round(inches), "free": free}
+                cache[key] = classify_jump(j, home)
                 dirty = True
             except Exception:
                 continue                    # offline: try again next time
         r = cache[key]
-        if r:
-            lvl = st.get("api", {}).get(j["char"], {}).get("level")
-            out.append(dict(r, when=j["when"], char=j["char"], cost=0 if r["free"] else wp_cost(lvl, r["inches"])))
+        lvl = st.get("api", {}).get(j["char"], {}).get("level")
+        cost = wp_cost(lvl, r["inches"]) if r["kind"] == "waypoint" and not r["free"] and r["inches"] is not None else 0
+        out.append(dict(r, when=j["when"], char=j["char"], cost=cost, gap=j["gap"]))
     if dirty:
         os.makedirs(CACHE, exist_ok=True)
         json.dump(cache, open(cache_p, "w"))
-    return out
+    return [x for x in out if kinds is None or x["kind"] in kinds]
 
 
 def cmd_waypoints(st, args):
-    wps = resolve_jumps(st)
+    wps = resolve_jumps(st, {"waypoint"})
     if not wps:
         print("No waypoint use recorded yet.")
         return
     walked = sum(total(c) for c in st["chars"].values())
-    tele = sum(w["metres"] for w in wps)
+    tele = sum(w["metres"] or 0 for w in wps)
     cost = sum(w["cost"] for w in wps)
     td = [w for w in wps if w["when"][:10] == today()]
     print(f"Waypoints used     {len(wps)}   (today {len(td)})")
     print(f"Teleported         {fmt(tele)}   average {fmt(tele / len(wps))} per jump")
+    print(f"Loading            {sum(w['gap'] for w in wps) / len(wps):.1f} s average, {hours(sum(w['gap'] for w in wps))} in total")
     print(f"Cost (estimated)   {coins(cost)}   average {coins(cost // len(wps))}   today {coins(sum(w['cost'] for w in td))}")
     if walked:
         print(f"Walked vs ported   {fmt(walked)} on your own feet, mounts and wings vs {fmt(tele)} by waypoint "
@@ -1155,10 +1303,12 @@ def cmd_waypoints(st, args):
     print("\nFavourite waypoints")
     for (n, m), k in collections.Counter((w["wp"], w["map"]) for w in wps).most_common(8):
         print(f"  {k:>4}×  {n}  ({m})")
+    far = max(wps, key=lambda w: w["metres"] or 0)
+    print(f"\nLongest jump  {fmt(far['metres'] or 0)} to {far['dest']} ({far['map']}), {coins(far['cost'])}")
     print("\nBy character")
     for ch, k in collections.Counter(w["char"] for w in wps).most_common():
         mine = [w for w in wps if w["char"] == ch]
-        print(f"  {ch:<22} {k:>4}×  {fmt(sum(w['metres'] for w in mine)):>9}  {coins(sum(w['cost'] for w in mine))}")
+        print(f"  {ch:<22} {k:>4}×  {fmt(sum(w['metres'] or 0 for w in mine)):>9}  {coins(sum(w['cost'] for w in mine))}")
     print("\nCosts use the wiki's level × distance fit, without guild or other discounts, so expect a few copper off.")
 
 
@@ -1192,6 +1342,138 @@ def cmd_falls(st, args):
           "again and respawn somewhere else.")
 
 
+def cmd_travel(st, args):
+    js = resolve_jumps(st)
+    if not js:
+        print("No travel recorded yet.")
+        return
+    kinds = collections.defaultdict(list)
+    for j in js:
+        kinds[j["kind"]].append(j)
+    print(f"{'how':<22} {'times':>6} {'distance':>10} {'average':>9} {'loading avg':>12} {'total':>8}")
+    for k, lst in sorted(kinds.items(), key=lambda kv: -len(kv[1])):
+        dist = [j["metres"] for j in lst if j["metres"] is not None]
+        loads = [j["gap"] for j in lst if k != "skill teleport"]
+        print(f"{k:<22} {len(lst):>6} {fmt(sum(dist)):>10} {fmt(sum(dist) / len(dist)) if dist else '-':>9} "
+              f"{f'{sum(loads) / len(loads):.1f} s' if loads else '-':>12} {hours(sum(loads)) if loads else '-':>8}")
+    loads = [j for j in js if j["kind"] != "skill teleport"]
+    if loads:
+        slow = max(loads, key=lambda j: j["gap"])
+        print(f"\nLoading screens {len(loads)}, {hours(sum(j['gap'] for j in loads))} in total, "
+              f"slowest {slow['gap']:.0f} s ({slow['kind']} to {slow['dest']})")
+    for k in ("pass, portal or tome", "home instance", "instance", "map portal"):
+        if kinds.get(k):
+            print(f"\n{k}")
+            for d, n in collections.Counter(j["dest"] for j in kinds[k]).most_common(8):
+                print(f"  {n:>4}×  {d}")
+    tot = sum(j["metres"] or 0 for j in js)
+    walked = sum(total(c) for c in st["chars"].values())
+    print(f"\nAll travel {fmt(walked + tot)}: {fmt(walked)} under your own power, {fmt(tot)} teleported.")
+    print("Kinds are guessed from where you land: next to a waypoint, in your home instance, near a map edge, "
+          "in an instance. Passes, portal scrolls and tomes all land in 'pass, portal or tome' with their destination.")
+
+
+def cmd_mounts(st, args):
+    ups, rides, dist = collections.Counter(), {}, collections.Counter()
+    swaps = air = 0
+    present = collections.Counter()
+    for c in st["chars"].values():
+        ups.update(c.get("ups", {}))
+        swaps += c.get("swaps", 0)
+        air += c.get("air_dismounts", 0)
+        for m, r in c.get("rides", {}).items():
+            x = rides.setdefault(m, {"n": 0, "s": 0.0, "max": 0.0})
+            x["n"] += r["n"]
+            x["s"] += r["s"]
+            x["max"] = max(x["max"], r["max"])
+        dist.update(per_mount(c))
+        for k, b in c["buckets"].items():
+            present[k.split("|")[0]] += b[2]
+    if not present:
+        print("Nothing tracked yet.")
+        return
+    allt = sum(present.values())
+    print(f"{'':<14} {'mount-ups':>9} {'time':>8} {'share':>6} {'avg ride':>9} {'longest':>8} {'distance':>10}")
+    for m in sorted(present, key=lambda k: -present[k]):
+        r = rides.get(m)
+        print(f"{m:<14} {ups.get(m, '') if m in ups else '':>9} {hours(present[m]):>8} "
+              f"{100 * present[m] / allt:>5.0f}% {hours(r['s'] / r['n']) if r and r['n'] else '':>9} "
+              f"{hours(r['max']) if r else '':>8} {fmt(dist[m]):>10}")
+    n = sum(ups.values())
+    hops = collections.Counter()
+    for c in st["chars"].values():
+        hops.update(c.get("hops", {}))
+    if hops:
+        print("\nJumps  " + ",  ".join(f"{k} {v}" for k, v in hops.most_common()))
+    print(f"\nMounted up {n}× in total, swapped mount in the saddle {swaps}×, jumped off in mid-air {air}×")
+    if ups:
+        fav = ups.most_common(1)[0]
+        print(f"Favourite ride {fav[0]} ({fav[1]}×)")
+    days = [d for d in st.get("daily", {}).values() if d["s"] > 60]
+    if days and n:
+        print(f"Average {n / len(days):.1f} mount-ups per day played")
+
+
+def streaks(dates):
+    ds = sorted(dt.date.fromisoformat(d) for d in dates)
+    best = cur = 1 if ds else 0
+    for a, b in zip(ds, ds[1:]):
+        cur = cur + 1 if (b - a).days == 1 else 1
+        best = max(best, cur)
+    now = 0
+    d = dt.date.today()
+    s_ = set(ds)
+    while d in s_ or (now == 0 and d == dt.date.today()):
+        if d in s_:
+            now += 1
+        d -= dt.timedelta(days=1)
+        if d not in s_:
+            break
+    return best, now
+
+
+def cmd_days(st, args):
+    daily = {d: v for d, v in st.get("daily", {}).items() if v["s"] > 60}
+    if not daily:
+        print("No full day tracked yet.")
+        return
+    dist = st.get("days", {})
+    wp_by_day = collections.Counter(j["when"][:10] for j in resolve_jumps(st, {"waypoint"}))
+    n = len(daily)
+    play = sum(v["s"] for v in daily.values())
+    m = sum(dist.get(d, 0) for d in daily)
+    print(f"Days played {n}   average per day: {hours(play / n)} played, {fmt(m / n)} moved, "
+          f"{sum(v['ups'] for v in daily.values()) / n:.0f} mount-ups, {sum(wp_by_day.values()) / n:.1f} waypoints")
+    best, now = streaks(daily)
+    print(f"Longest streak {best} days in a row, current {now}")
+    print("\nTop days by distance")
+    for d in sorted(daily, key=lambda d: -dist.get(d, 0))[:5]:
+        v = daily[d]
+        print(f"  {d} {dt.date.fromisoformat(d).strftime('%a')}  {fmt(dist.get(d, 0)):>9}  {hours(v['s']):>7}  "
+              f"{v['ups']:>3} mount-ups  {wp_by_day.get(d, 0):>3} waypoints  {', '.join(v['chars'][:3])}")
+    print("\nWeekdays (time played)")
+    wd = collections.Counter()
+    for d, v in daily.items():
+        wd[dt.date.fromisoformat(d).weekday()] += v["s"]
+    top = max(wd.values())
+    for i, name in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
+        print(f"  {name}  {bar(wd[i], top)}  {hours(wd[i])}")
+    hrs = {int(k): v for k, v in st.get("hours", {}).items()}
+    if hrs:
+        print("\nTime of day")
+        top = max(hrs.values())
+        blocks = " ▁▂▃▄▅▆▇█"
+        print("  " + "".join(blocks[round(8 * hrs.get(h, 0) / top)] for h in range(24)))
+        print("  0     6     12    18   23")
+        peak = max(hrs, key=hrs.get)
+        print(f"  you play most around {peak}:00")
+    ss = [x for x in st.get("sessions", []) if x["s"] > 60]
+    if ss:
+        longest = max(ss, key=lambda x: x["s"])
+        print(f"\nSessions {len(ss)}, average {hours(sum(x['s'] for x in ss) / len(ss))}, longest {hours(longest['s'])} "
+              f"({longest['char']}, {longest['start'][:10]}, {fmt(longest['m'])}, {len(longest['maps'])} maps)")
+
+
 def main():
     global UNIT, UNIT_NAME
     args = sys.argv[1:]
@@ -1206,7 +1488,8 @@ def main():
         return
     fn = {"summary": cmd_summary, "chars": cmd_chars, "speeds": cmd_speeds, "maps": cmd_maps,
           "records": cmd_records, "estimate": cmd_estimate, "live": cmd_live,
-          "heatmap": cmd_heatmap, "waypoints": cmd_waypoints, "falls": cmd_falls, "probe": cmd_probe, "water": cmd_water}.get(cmd)
+          "heatmap": cmd_heatmap, "waypoints": cmd_waypoints, "falls": cmd_falls,
+          "travel": cmd_travel, "mounts": cmd_mounts, "days": cmd_days, "probe": cmd_probe, "water": cmd_water}.get(cmd)
     if not fn:
         print(open(__file__).read().split("\nimport")[0].replace("# ", "").replace("#", ""))
         sys.exit(1)
