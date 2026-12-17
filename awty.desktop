@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=GW2 Distance
+Name=Are We There Yet?
 Comment=How far your Guild Wars 2 characters move
-Exec=gw2-distance-app
-Icon=gw2-distance
+Exec=awty-app
+Icon=awty
 Categories=Game;Utility;
-StartupWMClass=io.github.flo_coast.Gw2Distance
+StartupWMClass=io.github.flo_coast.AreWeThereYet

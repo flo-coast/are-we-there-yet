@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# gw2-distance-app: the desktop window for gw2-distance. Same tabs as the in-game Nexus window (both come from
+# awty-app: the desktop window for awty. Same tabs as the in-game Nexus window (both come from
 # ui_export.py), plus a character filter and the heatmaps. Reads the stats file, refreshes while you play.
-# GW2D_SHOT=<file.png> renders the window to a picture and quits (tests).
+# AWTY_SHOT=<file.png> renders the window to a picture and quits (tests).
 import json, os, sys, threading
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-for p in (HERE, os.path.expanduser("~/.local/lib/gw2-distance")):
+for p in (HERE, os.path.expanduser("~/.local/lib/awty")):
     if os.path.exists(os.path.join(p, "ui_export.py")):
         sys.path.insert(0, p)
         break
@@ -15,7 +15,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk                    # noqa: E402
 
-import gw2distance as g                                     # noqa: E402
+import awty as g                                     # noqa: E402
 import ui_export                                            # noqa: E402
 
 ALL = "All characters"
@@ -142,7 +142,7 @@ class HeatPage(Gtk.Box):
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="GW2 Distance", default_width=1100, default_height=760)
+        super().__init__(application=app, title="Are We There Yet?", default_width=1100, default_height=760)
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         side = Gtk.StackSidebar(stack=self.stack, width_request=170)
         self.who = Gtk.DropDown()
@@ -230,13 +230,13 @@ def shot(win, path, pagename):
 
 
 def main():
-    app = Adw.Application(application_id="io.github.flo_coast.Gw2Distance")
+    app = Adw.Application(application_id="io.github.flo_coast.AreWeThereYet")
 
     def activate(a):
         win = a.get_active_window() or Window(a)
         win.present()
-        if os.environ.get("GW2D_SHOT"):
-            shot(win, os.environ["GW2D_SHOT"], os.environ.get("GW2D_PAGE"))
+        if os.environ.get("AWTY_SHOT"):
+            shot(win, os.environ["AWTY_SHOT"], os.environ.get("AWTY_PAGE"))
     app.connect("activate", activate)
     app.run([])
 

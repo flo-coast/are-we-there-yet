@@ -2,7 +2,7 @@
 Description=Count how far GW2 characters move (reads MumbleLink, idles while GW2 is closed)
 
 [Service]
-ExecStart=/usr/bin/python3 -I %h/.local/lib/gw2-distance/gw2distance.py daemon
+ExecStart=/usr/bin/python3 -I %h/.local/lib/awty/awty.py daemon
 Restart=on-failure
 RestartSec=10
 Nice=10

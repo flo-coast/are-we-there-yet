@@ -1,4 +1,4 @@
-# ui_export.py: every statistic of gw2-distance as tabs of blocks, for the in-game Nexus window (ui.txt)
+# ui_export.py: every statistic of awty as tabs of blocks, for the in-game Nexus window (ui.txt)
 # and the desktop app (ui.json). One source, so both always show the same numbers.
 #
 # A tab is {"name", "blocks": [...]}, a block one of
@@ -7,7 +7,7 @@
 #   {"t": "table", "h": [columns], "r": [[cells]]}
 import collections, datetime as dt, json, os
 
-import gw2distance as g
+import awty as g
 
 
 def head(v):

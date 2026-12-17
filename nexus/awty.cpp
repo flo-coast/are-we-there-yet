@@ -1,5 +1,5 @@
-// gw2-distance for Nexus: shows the statistics of the gw2-distance tracker in game.
-// The tracker is a separate program on Linux that reads MumbleLink. It writes addons/gw2-distance/ui.txt
+// Are We There Yet? for Nexus: shows the statistics of the awty tracker in game.
+// The tracker is a separate program on Linux that reads MumbleLink. It writes addons/awty/ui.txt
 // (all tabs) and live.txt (one line, every second); this addon only draws them with Nexus' ImGui.
 // If Raidcore's RTAPI addon is loaded, it also writes rt.txt ten times a second: the character state flags
 // (alive, downed, swimming, underwater, gliding), so the tracker knows them exactly instead of guessing.
@@ -30,9 +30,9 @@ float refreshSec = 0.25f;                      // how often the live numbers are
 const float REFRESH[] = {0.1f, 0.25f, 0.5f, 1.0f, 2.0f};
 bool loggedOnce = false;
 int fallbackTab = 0;
-const char* WINDOW = "GW2 Distance";
-const char* KB_TOGGLE = "KB_GW2DIST_TOGGLE";
-const char* KB_MINI = "KB_GW2DIST_MINI";
+const char* WINDOW = "Are We There Yet?";
+const char* KB_TOGGLE = "KB_AWTY_TOGGLE";
+const char* KB_MINI = "KB_AWTY_MINI";
 
 struct Block {
     char kind;                                  // H head, T text, K key/value, B bars, R table
@@ -209,7 +209,7 @@ void render() {
         ImGuiWindowFlags fl = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize |
                               ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoCollapse;
         if (lockMini) fl |= ImGuiWindowFlags_NoMove;
-        if (ImGui::Begin("GW2 Distance mini", nullptr, fl)) {
+        if (ImGui::Begin("Are We There Yet mini", nullptr, fl)) {
             if (live.size() >= 6) {
                 ImGui::TextColored(GOLD, "%s", live[1].c_str());
                 ImGui::SameLine();
@@ -217,7 +217,7 @@ void render() {
                 ImGui::Text("%.1f m/s  %.0f km/h%s", ms, ms * 3.6, live[2] == "1" ? "  (combat)" : "");
                 ImGui::TextColored(DIM, "session %s   today %s", live[4].c_str(), live[5].c_str());
             } else {
-                ImGui::TextColored(DIM, "gw2-distance: tracker not running");
+                ImGui::TextColored(DIM, "Are We There Yet? tracker not running");
             }
             // drag anywhere to move it; a click that didn't move opens the big window
             if (ImGui::IsWindowHovered() && ImGui::IsMouseReleased(0) &&
@@ -240,8 +240,8 @@ void render() {
         }
         bool bar = false;
         if (tabs.empty()) {
-            ImGui::TextWrapped("No data yet. The gw2-distance tracker on your PC writes it while you play. "
-                               "Is it running? (systemctl --user status gw2-distance)");
+            ImGui::TextWrapped("No data yet. The awty tracker on your PC writes it while you play. "
+                               "Is it running? (systemctl --user status awty)");
         } else if ((bar = ImGui::BeginTabBar("tabs"))) {
             for (size_t t = 0; t < tabs.size(); ++t) {
                 if (ImGui::BeginTabItem(tabs[t].name.c_str())) {
@@ -268,7 +268,7 @@ void render() {
             snprintf(msg, sizeof msg, "big window: %d tabs, %d blocks in the first, tab bar %s, window %.0fx%.0f",
                      (int)tabs.size(), tabs.empty() ? 0 : (int)tabs[0].blocks.size(), bar ? "open" : "NOT open",
                      ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
-            api->Log(LOGL_INFO, "gw2-distance", msg);
+            api->Log(LOGL_INFO, "awty", msg);
         }
     }
     ImGui::End();
@@ -297,7 +297,7 @@ void loadSettings() {
 }
 
 void options() {
-    ImGui::TextColored(GOLD, "GW2 Distance");
+    ImGui::TextColored(GOLD, "Are We There Yet?");
     if (ImGui::Checkbox("Show the small live display", &showMini)) saveSettings();
     if (ImGui::Checkbox("Lock the small display in place", &lockMini)) saveSettings();
     if (ImGui::Checkbox("Show the statistics window", &showMain)) saveSettings();
@@ -347,7 +347,7 @@ void load(AddonAPI_t* a) {
     api = a;
     ImGui::SetCurrentContext((ImGuiContext*)api->ImguiContext);
     ImGui::SetAllocatorFunctions((void* (*)(size_t, void*))api->ImguiMalloc, (void (*)(void*, void*))api->ImguiFree);
-    dir = api->Paths_GetAddonDirectory("gw2-distance");
+    dir = api->Paths_GetAddonDirectory("awty");
     CreateDirectoryA(dir.c_str(), nullptr);
     loadSettings();
     nexus = (NexusLinkData_t*)api->DataLink_Get(DL_NEXUS_LINK);
@@ -359,12 +359,12 @@ void load(AddonAPI_t* a) {
     api->GUI_RegisterCloseOnEscape(WINDOW, &showMain);
     api->InputBinds_RegisterWithString(KB_TOGGLE, onKey, "ALT+SHIFT+D");
     api->InputBinds_RegisterWithString(KB_MINI, onKey, "ALT+SHIFT+M");
-    api->Textures_LoadFromFile("TEX_GW2DIST_ICON", (dir + "\\icon.png").c_str(), noTexture);
-    api->Textures_LoadFromFile("TEX_GW2DIST_ICON_HOVER", (dir + "\\icon_hover.png").c_str(), noTexture);
-    api->QuickAccess_Add("QA_GW2DIST", "TEX_GW2DIST_ICON", "TEX_GW2DIST_ICON_HOVER", KB_TOGGLE, "GW2 Distance");
+    api->Textures_LoadFromFile("TEX_AWTY_ICON", (dir + "\\icon.png").c_str(), noTexture);
+    api->Textures_LoadFromFile("TEX_AWTY_ICON_HOVER", (dir + "\\icon_hover.png").c_str(), noTexture);
+    api->QuickAccess_Add("QA_AWTY", "TEX_AWTY_ICON", "TEX_AWTY_ICON_HOVER", KB_TOGGLE, "Are We There Yet?");
     running = true;
     thread = CreateThread(nullptr, 0, writer, nullptr, 0, nullptr);
-    api->Log(LOGL_INFO, "gw2-distance", rt ? "loaded, RTAPI found" : "loaded, RTAPI not loaded (yet)");
+    api->Log(LOGL_INFO, "awty", rt ? "loaded, RTAPI found" : "loaded, RTAPI not loaded (yet)");
 }
 
 void unload() {
@@ -374,7 +374,7 @@ void unload() {
         CloseHandle(thread);
         thread = nullptr;
     }
-    api->QuickAccess_Remove("QA_GW2DIST");
+    api->QuickAccess_Remove("QA_AWTY");
     api->InputBinds_Deregister(KB_TOGGLE);
     api->InputBinds_Deregister(KB_MINI);
     api->GUI_DeregisterCloseOnEscape(WINDOW);
@@ -396,11 +396,11 @@ AddonDefinition_t def{};
 extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef() {
     def.Signature = 0x5D1A7C42;          // random, not a library addon
     def.APIVersion = NEXUS_API_VERSION;
-    def.Name = "GW2 Distance";
-    def.Version = {1, 0, 0, 0};
+    def.Name = "Are We There Yet?";
+    def.Version = {0, 9, 0, 0};
     def.Author = "flo-coast";
     def.Description = "Shows how far you move: mounts, gliding, swimming, waypoints, movement skills, falls, days. "
-                      "Needs the gw2-distance tracker running on your PC.";
+                      "Needs the awty tracker running on your PC.";
     def.Load = load;
     def.Unload = unload;
     def.Flags = AF_None;

@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
-# gw2-distance: counts how far your GW2 characters move. Reads only MumbleLink (the official overlay
+# Are We There Yet? (awty): counts how far your GW2 characters move. Reads only MumbleLink (the official overlay
 # interface), never touches the game. Under Proton the link is a Wine file mapping inside Gw2-64.exe,
 # found via /proc/<pid>/maps and read via /proc/<pid>/mem (allowed for the same user).
 #
-#   gw2-distance daemon        collect (runs as a user service, idles while GW2 isn't running)
-#   gw2-distance [summary]     overall, today, mounts, game modes, speeds, characters
-#   gw2-distance chars|maps|speeds|records|estimate [--now]|live
-#   gw2-distance waypoints     waypoint uses, teleported distance, estimated costs
-#   gw2-distance travel        every teleport by kind: waypoints, passes/portals/tomes, home instance, borders
-#   gw2-distance mounts        mount-ups, ride times, swaps, mid-air dismounts
-#   gw2-distance days          per-day averages, top days, weekdays, time of day, streaks, sessions
-#   gw2-distance skills        movement skills: blinks, dodges, leaps and dashes
-#   gw2-distance falls         falls by height, landings, deaths after a fall
-#   gw2-distance heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
-#   gw2-distance probe         live view of the glide/swim detection, for tuning [detect] in config.toml
-#   gw2-distance water here [radius]|none|reset|list    lakes above sea level, maps without sea
+#   awty daemon        collect (runs as a user service, idles while GW2 isn't running)
+#   awty [summary]     overall, today, mounts, game modes, speeds, characters
+#   awty chars|maps|speeds|records|estimate [--now]|live
+#   awty waypoints     waypoint uses, teleported distance, estimated costs
+#   awty travel        every teleport by kind: waypoints, passes/portals/tomes, home instance, borders
+#   awty mounts        mount-ups, ride times, swaps, mid-air dismounts
+#   awty days          per-day averages, top days, weekdays, time of day, streaks, sessions
+#   awty skills        movement skills: blinks, dodges, leaps and dashes
+#   awty falls         falls by height, landings, deaths after a fall
+#   awty heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
+#   awty probe         live view of the glide/swim detection, for tuning [detect] in config.toml
+#   awty water here [radius]|none|reset|list    lakes above sea level, maps without sea
 #   --units game               show game units (1 unit = 1 inch) instead of metres
 import collections, datetime as dt, json, math, os, signal, struct, sys, threading, time
 import tomllib, urllib.request
 
 HOME = os.path.expanduser("~")
-DATA = os.environ.get("GW2D_DATA", f"{HOME}/.local/share/gw2-distance/stats.json")
-LIVE = os.environ.get("GW2D_LIVE", f"/run/user/{os.getuid()}/gw2-distance/live.json")
-CONFIGS = [f"{HOME}/.config/gw2-distance/config.toml", f"{HOME}/.config/gw2-touchbar/config.toml"]
+DATA = os.environ.get("AWTY_DATA", f"{HOME}/.local/share/awty/stats.json")
+LIVE = os.environ.get("AWTY_LIVE", f"/run/user/{os.getuid()}/awty/live.json")
+CONFIGS = [f"{HOME}/.config/awty/config.toml", f"{HOME}/.config/gw2-touchbar/config.toml"]
 API = "https://api.guildwars2.com/v2"
 NAME = "Guild Wars 2".encode("utf-16-le")
 MOUNTS = {0: "foot", 1: "jackal", 2: "griffon", 3: "springer", 4: "skimmer", 5: "raptor",
@@ -33,15 +33,16 @@ RATE = 0.1            # seconds between samples
 TELEPORT = 130.0      # m/s; anything faster is a waypoint, portal or respawn, not movement
 MOVING = 0.3          # m/s; slower counts as standing
 ESTIMATE_DAYS = 30
+VERSION = "0.9.0-beta"
 UNIT = 1.0            # metres per shown unit, set by --units
 UNIT_NAME = "m"
 HEAT = os.path.join(os.path.dirname(DATA), "heat.json")
-WATER = f"{HOME}/.config/gw2-distance/water.json"
-CACHE = f"{HOME}/.cache/gw2-distance"
-PICS = f"{HOME}/Pictures/gw2-distance"
+WATER = f"{HOME}/.config/awty/water.json"
+CACHE = f"{HOME}/.cache/awty"
+PICS = f"{HOME}/Pictures/awty"
 CELL = 10.0           # heatmap cell, metres
 # Glide and swim are guessed from movement, MumbleLink has no flag for them. Tune in config.toml
-# [detect] after watching `gw2-distance probe` in game.
+# [detect] after watching `awty probe` in game.
 DETECT = dict(
     half_window=1.0,          # seconds before and after a sample that decide its state
     glide_min_h=4.0,          # m/s forward; glide 7.5-9.9 (slower when braking), so this only rules out standing
@@ -190,7 +191,7 @@ def game_dir():
 
 def addon_dir():
     g = game_dir()
-    return f"{g}/addons/gw2-distance" if g and os.path.isdir(f"{g}/addons") else None
+    return f"{g}/addons/awty" if g and os.path.isdir(f"{g}/addons") else None
 
 
 def gw2_pid():
@@ -319,7 +320,7 @@ def api_key():
 
 
 def api_get(path, key=None):
-    req = urllib.request.Request(f"{API}/{path}", headers={"User-Agent": "gw2-distance"})
+    req = urllib.request.Request(f"{API}/{path}", headers={"User-Agent": "are-we-there-yet"})
     if key:
         req.add_header("Authorization", "Bearer " + key)
     with urllib.request.urlopen(req, timeout=15) as r:
@@ -962,7 +963,7 @@ def estimates(st, early=False):
 def cmd_summary(st, args):
     chars = st["chars"]
     if not chars:
-        print("Nothing tracked yet. Is the daemon running?  systemctl --user status gw2-distance")
+        print("Nothing tracked yet. Is the daemon running?  systemctl --user status awty")
         return
     all_m = sum(total(c) for c in chars.values())
     mounts = collections.Counter()
@@ -982,7 +983,7 @@ def cmd_summary(st, args):
     cmd_chars(st, args, brief=True)
     est, left = estimates(st)
     if est is None:
-        print(f"\nLifetime estimates unlock in {left} days (gw2-distance estimate --now for a preview).")
+        print(f"\nLifetime estimates unlock in {left} days (awty estimate --now for a preview).")
 
 
 def cmd_chars(st, args, brief=False):
@@ -1138,7 +1139,7 @@ def tile(cont, floor, z, x, y):
         os.makedirs(os.path.dirname(p), exist_ok=True)
         try:
             req = urllib.request.Request(f"https://tiles.guildwars2.com/{cont}/{floor}/{z}/{x}/{y}.jpg",
-                                         headers={"User-Agent": "gw2-distance"})
+                                         headers={"User-Agent": "are-we-there-yet"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 open(p, "wb").write(r.read())
         except Exception:
@@ -1303,7 +1304,7 @@ def cmd_water(st, args):
         names = st.get("map_names", {})
         if not water:
             print("Only the default sea level is used. In game: stand with your feet at the waterline of a lake "
-                  "and run `gw2-distance water here 300`.")
+                  "and run `awty water here 300`.")
         for m, spots in water.items():
             print(f"{names.get(m) or 'map ' + m}: " + ("no sea" if spots == "none" else
                   ", ".join(f"surface {y:.1f} within {r:.0f} m" for _, _, y, r in spots)))
