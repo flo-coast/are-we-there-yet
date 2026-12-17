@@ -1245,7 +1245,8 @@ def classify_jump(j, home):
         out["kind"], out["dest"] = "waypoint", near[1]
         out["free"] = ti["continent_id"] == 2 or ti.get("type") in (
             "Pvp", "GvG", "BlueHome", "RedHome", "GreenHome", "Center", "EdgeOfTheMists")
-    elif fm != tm and edge_dist(fi, j["from"][1], j["from"][3]) < EDGE and edge_dist(ti, j["to"][1], j["to"][3]) < EDGE:
+    elif fm != tm and ((inches is not None and inches * INCH < 150) or (
+            edge_dist(fi, j["from"][1], j["from"][3]) < EDGE and edge_dist(ti, j["to"][1], j["to"][3]) < EDGE)):
         out["kind"] = "map portal"
         out["dest"] = f"{fi.get('name', fm)} → {ti.get('name', tm)}"
     elif ti.get("type") == "Instance":
