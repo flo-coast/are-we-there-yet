@@ -73,7 +73,7 @@ def tab_now(st, a, live):
     if live and live.get("playing"):
         b.append(head(live.get("char", "")))
         b.append(kv([("moving as", live.get("mount", "") + ("  (in combat)" if live.get("combat") else "")),
-                     ("speed", g.speed(live.get("speed", 0), 1)),
+                     ("speed", f"{g.speed(live.get('speed', 0), 1)}  ({live.get('speed', 0) * 3.6:.0f} km/h)"),
                      ("this session", g.fmt(live.get("session_m", 0))),
                      ("map", st.get("map_names", {}).get(str(live.get("map_id")), ""))]))
     else:

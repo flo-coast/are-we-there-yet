@@ -25,6 +25,11 @@ volatile bool running = false;
 
 bool showMain = false;
 bool showMini = true;
+bool lockMini = false;
+float refreshSec = 0.25f;                      // how often the live numbers are read
+const float REFRESH[] = {0.1f, 0.25f, 0.5f, 1.0f, 2.0f};
+bool loggedOnce = false;
+int fallbackTab = 0;
 const char* WINDOW = "GW2 Distance";
 const char* KB_TOGGLE = "KB_GW2DIST_TOGGLE";
 const char* KB_MINI = "KB_GW2DIST_MINI";
@@ -40,7 +45,7 @@ struct Tab {
 std::vector<Tab> tabs;
 std::vector<std::string> live;                 // char, state, combat, speed, session, today
 FILETIME uiStamp{}, liveStamp{};
-DWORD lastCheck = 0;
+DWORD lastLive = 0, lastUi = 0;
 
 std::vector<std::string> split(const std::string& s) {
     std::vector<std::string> out;
@@ -115,9 +120,12 @@ void parseUi(const std::string& text) {
 
 void refresh() {
     DWORD now = GetTickCount();
-    if (now - lastCheck < 1000) return;
-    lastCheck = now;
-    if (changed(dir + "\\ui.txt", uiStamp)) parseUi(slurp(dir + "\\ui.txt"));
+    if (now - lastUi >= 2000) {
+        lastUi = now;
+        if (changed(dir + "\\ui.txt", uiStamp)) parseUi(slurp(dir + "\\ui.txt"));
+    }
+    if (now - lastLive < (DWORD)(refreshSec * 1000)) return;
+    lastLive = now;
     if (changed(dir + "\\live.txt", liveStamp)) {
         std::string s = slurp(dir + "\\live.txt");
         while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
@@ -127,6 +135,8 @@ void refresh() {
 
 const ImVec4 GOLD(0.95f, 0.78f, 0.35f, 1.0f);
 const ImVec4 DIM(0.70f, 0.70f, 0.70f, 1.0f);
+
+void saveSettings();
 
 void drawBlock(const Block& b, int id) {
     ImGui::PushID(id);
@@ -196,27 +206,43 @@ void render() {
     if (showMini) {
         ImGui::SetNextWindowBgAlpha(0.55f);
         ImGui::SetNextWindowPos(ImVec2(20, 300), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("GW2 Distance mini", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize |
-                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoCollapse)) {
+        ImGuiWindowFlags fl = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize |
+                              ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoCollapse;
+        if (lockMini) fl |= ImGuiWindowFlags_NoMove;
+        if (ImGui::Begin("GW2 Distance mini", nullptr, fl)) {
             if (live.size() >= 6) {
                 ImGui::TextColored(GOLD, "%s", live[1].c_str());
                 ImGui::SameLine();
-                ImGui::Text("%s m/s%s", live[3].c_str(), live[2] == "1" ? "  (combat)" : "");
+                double ms = atof(live[3].c_str());
+                ImGui::Text("%.1f m/s  %.0f km/h%s", ms, ms * 3.6, live[2] == "1" ? "  (combat)" : "");
                 ImGui::TextColored(DIM, "session %s   today %s", live[4].c_str(), live[5].c_str());
             } else {
                 ImGui::TextColored(DIM, "gw2-distance: tracker not running");
             }
-            if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(0)) showMain = !showMain;
+            // drag anywhere to move it; a click that didn't move opens the big window
+            if (ImGui::IsWindowHovered() && ImGui::IsMouseReleased(0) &&
+                ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 16.0f)
+                showMain = !showMain;
         }
         ImGui::End();
     }
     if (!showMain) return;
     ImGui::SetNextWindowSize(ImVec2(560, 520), ImGuiCond_FirstUseEver);
     if (ImGui::Begin(WINDOW, &showMain)) {
+        int sel = 1;
+        for (int i = 0; i < 5; ++i)
+            if (REFRESH[i] == refreshSec) sel = i;
+        const char* names[] = {"0.1 s", "0.25 s", "0.5 s", "1 s", "2 s"};
+        ImGui::SetNextItemWidth(90);
+        if (ImGui::Combo("live refresh", &sel, names, 5)) {
+            refreshSec = REFRESH[sel];
+            saveSettings();
+        }
+        bool bar = false;
         if (tabs.empty()) {
             ImGui::TextWrapped("No data yet. The gw2-distance tracker on your PC writes it while you play. "
                                "Is it running? (systemctl --user status gw2-distance)");
-        } else if (ImGui::BeginTabBar("tabs")) {
+        } else if ((bar = ImGui::BeginTabBar("tabs"))) {
             for (size_t t = 0; t < tabs.size(); ++t) {
                 if (ImGui::BeginTabItem(tabs[t].name.c_str())) {
                     ImGui::BeginChild("scroll");
@@ -227,13 +253,31 @@ void render() {
             }
             ImGui::EndTabBar();
         }
+        if (!tabs.empty() && !bar) {                // fallback: plain buttons and a scroll area
+            for (size_t t = 0; t < tabs.size(); ++t) {
+                if (t) ImGui::SameLine();
+                if (ImGui::Button(tabs[t].name.c_str())) fallbackTab = (int)t;
+            }
+            if (fallbackTab >= (int)tabs.size()) fallbackTab = 0;
+            ImGui::Separator();
+            for (size_t i = 0; i < tabs[fallbackTab].blocks.size(); ++i) drawBlock(tabs[fallbackTab].blocks[i], (int)i);
+        }
+        if (!loggedOnce) {
+            loggedOnce = true;
+            char msg[160];
+            snprintf(msg, sizeof msg, "big window: %d tabs, %d blocks in the first, tab bar %s, window %.0fx%.0f",
+                     (int)tabs.size(), tabs.empty() ? 0 : (int)tabs[0].blocks.size(), bar ? "open" : "NOT open",
+                     ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
+            api->Log(LOGL_INFO, "gw2-distance", msg);
+        }
     }
     ImGui::End();
 }
 
 void saveSettings() {
     if (FILE* f = fopen((dir + "\\settings.txt").c_str(), "wb")) {
-        fprintf(f, "mini %d\nmain %d\n", showMini ? 1 : 0, showMain ? 1 : 0);
+        fprintf(f, "mini %d\nmain %d\nlock %d\nrefresh_ms %d\n", showMini ? 1 : 0, showMain ? 1 : 0, lockMini ? 1 : 0,
+                (int)(refreshSec * 1000));
         fclose(f);
     }
 }
@@ -245,6 +289,8 @@ void loadSettings() {
         while (fscanf(f, "%31s %d", key, &v) == 2) {
             if (!strcmp(key, "mini")) showMini = v != 0;
             if (!strcmp(key, "main")) showMain = v != 0;
+            if (!strcmp(key, "lock")) lockMini = v != 0;
+            if (!strcmp(key, "refresh_ms") && v >= 50 && v <= 5000) refreshSec = v / 1000.0f;
         }
         fclose(f);
     }
@@ -253,7 +299,9 @@ void loadSettings() {
 void options() {
     ImGui::TextColored(GOLD, "GW2 Distance");
     if (ImGui::Checkbox("Show the small live display", &showMini)) saveSettings();
+    if (ImGui::Checkbox("Lock the small display in place", &lockMini)) saveSettings();
     if (ImGui::Checkbox("Show the statistics window", &showMain)) saveSettings();
+    ImGui::TextColored(DIM, "Drag the small display anywhere to move it, click it to open the statistics.");
     ImGui::TextColored(DIM, "Hotkeys: Alt+Shift+D window, Alt+Shift+M small display (change them in Nexus keybinds).");
     ImGui::TextColored(DIM, rt ? "RTAPI found: gliding, swimming, downed and deaths are exact."
                                : "Install RealTime API from the Nexus library for exact gliding, swimming and deaths.");

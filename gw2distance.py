@@ -813,7 +813,7 @@ class Collector:
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: stop.set())
-        last_live, speeds = 0.0, collections.deque(maxlen=10)
+        last_live, speeds = 0.0, collections.deque()
         while not stop.is_set():
             s = self.link.read()
             t = time.monotonic()
@@ -836,9 +836,17 @@ class Collector:
             with self.lock:
                 self.note_jump(s, t)
             with self.lock:
-                speeds.append(self.feed(s, t))
-            if t - last_live > 1:
-                self.write_live(s, sum(speeds) / len(speeds))
+                self.feed(s, t)
+            if speeds and (speeds[-1][2] != s["map_id"] or math.dist(speeds[-1][1], s["pos"]) > 25):
+                speeds.clear()                  # teleport or new map: no speed across it
+            speeds.append((t, s["pos"], s["map_id"]))
+            while speeds and t - speeds[0][0] > 0.5:
+                speeds.popleft()
+            if t - last_live >= 0.2:            # live speed over the last half second, 5 times a second
+                v = 0.0
+                if len(speeds) > 1 and speeds[-1][0] > speeds[0][0]:
+                    v = sum(math.dist(a[1], b[1]) for a, b in zip(speeds, list(speeds)[1:])) / (speeds[-1][0] - speeds[0][0])
+                self.write_live(s, v)
                 last_live = t
             if t - self.ui_at > 3 and not (self.ui_thread and self.ui_thread.is_alive()):
                 self.ui_at = t
