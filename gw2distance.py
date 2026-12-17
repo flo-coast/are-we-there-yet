@@ -39,10 +39,10 @@ CELL = 10.0           # heatmap cell, metres
 # [detect] after watching `gw2-distance probe` in game.
 DETECT = dict(
     half_window=1.0,          # seconds before and after a sample that decide its state
-    glide_min_h=4.0,          # m/s forward
-    glide_sink_min=0.7,       # m/s down, slower is walking/standing
-    glide_sink_max=5.5,       # m/s down, faster is falling
-    glide_sink_std=0.35,      # gliding sinks evenly, terrain is bumpy
+    glide_min_h=4.0,          # m/s forward; glide 7.5-9.9 (slower when braking), so this only rules out standing
+    glide_sink_min=2.6,       # m/s down; gliding sinks at a fixed 2.87 whatever the forward speed
+    glide_sink_max=3.1,       # m/s down
+    glide_sink_std=0.2,       # spread of 0.5 s sink speeds; glide 0.10-0.20, slopes mostly 0.26+
     updraft_rise=4.0,         # m/s up for 2 s on foot = updraft or ley line (uphill running stays below)
     sea_level=0.0,            # y of the open water surface in most maps
     swim_below=0.9,           # metres below the surface = swimming
