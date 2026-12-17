@@ -558,7 +558,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef() {
     def.Signature = 0x5D1A7C42;          // random, not a library addon
     def.APIVersion = NEXUS_API_VERSION;
     def.Name = "Are We There Yet?";
-    def.Version = {0, 10, 0, 0};
+    def.Version = {0, 10, 1, 0};
     def.Author = "flo-coast";
     def.Description = "How far you move: mounts, gliding, swimming, waypoints, movement skills, falls, days. "
                       "RealTime API makes gliding, swimming and deaths exact.";

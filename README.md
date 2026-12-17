@@ -2,8 +2,6 @@
 
 A distance tracker for Guild Wars 2. It counts how far your characters move, on foot, on every mount, gliding and swimming, and keeps a whole pile of statistics around that. It's a Nexus addon that works on its own, on Windows and on Linux. On Linux there's also a tracker service with a desktop app and heatmaps.
 
-> **Beta.** It works on my machine and has been tested in game, but the detection of some things is still being tuned. Expect numbers to shift a bit between versions.
-
 ![The desktop app](docs/app-travel.png)
 
 ## What it tracks
@@ -24,7 +22,7 @@ A distance tracker for Guild Wars 2. It counts how far your characters move, on 
 
 The [Nexus](https://raidcore.gg/nexus) addon reads MumbleLink, the interface GW2 offers to addons and overlays, and counts everything right inside the game. Gliding and swimming are read from how you move. If you have the [RealTime API](https://github.com/gwdevcommunity/GW2-RealTime-API-Releases) addon in Nexus too, they come straight from the game, and downs and deaths get counted as well.
 
-On Linux you can also run the tracker as a user service. It reads the same MumbleLink from outside the game and feeds the desktop app, the heatmaps and the lifetime estimate. While it runs, the addon shows its numbers and doesn't count anything twice.
+On Linux you can also run the tracker as a user service. It reads the same MumbleLink from outside the game and feeds the desktop app, the heatmaps and the lifetime estimate. While it runs, the addon shows its numbers and keeps its own count in the background, in its own file, so nothing gets counted twice.
 
 ## How it's measured
 
@@ -38,7 +36,7 @@ On Linux you can also run the tracker as a user service. It reads the same Mumbl
 
 **Speed boosts.** Steady stretches on level ground are compared to the base run speed of 7.47 m/s (294 units/s). About +25% counts as a signet or trait, +33% as swiftness, +100% as superspeed, slower as slowed. Swimming is shown in 10% steps above the base.
 
-**Waypoints.** A loading screen or a jump of more than 25 m that lands within 20 m of a waypoint from the GW2 API. The distance is the straight line from where you stood. The cost uses the community formula from the GW2 wiki (level and distance), WvW and PvP are free. Loading time is how long MumbleLink stopped updating.
+**Waypoints.** A loading screen or a jump of more than 25 m that lands within 20 m of a waypoint from the GW2 API. The distance is the straight line from where you stood. The cost uses the community formula from the GW2 wiki (level and distance), WvW and PvP are free. The addon gets your level from RealTime API, the Linux tracker from the GW2 API, and without either it assumes level 80. Loading time is how long MumbleLink stopped updating.
 
 **Other travel.** Landing in your home instance, a map change that puts you within 150 m of where you were or at the map's edge (map portal), a map of the type instance, and everything else that changes the map is a pass, portal scroll or tome.
 
@@ -58,7 +56,7 @@ The same text is in the How it works tab in game and in the app.
 
 ### Just the addon, Windows or Linux
 
-Get `awty.dll` from the [latest release](https://github.com/flo-coast/are-we-there-yet/releases), put it in the `addons` folder of your GW2 install, open Nexus with Ctrl+O and load Are We There Yet? under Addons. Alt+Shift+D opens the big window. The small live display can be dragged anywhere, a click opens the big window. Nexus keeps the addon up to date from the releases here.
+Get `awty.dll` from the [latest release](https://github.com/flo-coast/are-we-there-yet/releases), put it in the `addons` folder of your GW2 install, open Nexus with Ctrl+O and load Are We There Yet? under Addons. Alt+Shift+D opens the big window, Alt+Shift+M shows or hides the small live display. That one can be dragged anywhere, a click opens the big window. Nexus keeps the addon up to date from the releases here.
 
 ### On Linux with the tracker and the desktop app
 
@@ -70,7 +68,7 @@ cd are-we-there-yet
 
 The installer sets up the tracker and then asks whether you want the in-game window, the desktop app or both. The in-game window needs Nexus in your GW2 folder. The DLL gets built if you have MinGW (`mingw-w64-gcc` on Arch), otherwise it comes from the latest release.
 
-The waypoint costs and the lifetime estimate use a GW2 API key with the `characters` permission. Put it in `~/.config/awty/config.toml` as `api_key = "..."`.
+The Linux tracker can use a GW2 API key with the `characters` permission. Put it in `~/.config/awty/config.toml` as `api_key = "..."`. It's needed for the lifetime estimate, and it gives the waypoint costs your real level instead of 80. The addon doesn't need a key.
 
 ## In the terminal
 
@@ -92,7 +90,7 @@ awty probe      live view of the glide and swim detection
 - Nothing is uploaded anywhere. The addon keeps its data in `addons/awty/stats.json`, the Linux tracker in `~/.local/share/awty`
 - If a lake sits above sea level, stand at its waterline and run `awty water here 300`, so swimming there gets counted
 - Gliding and swimming without RealTime API are guesses from movement. They hold up well in testing but a perfectly steady slope can still fool it now and then
-- Waypoint costs follow the formula the community worked out on the GW2 wiki, without guild discounts
+- Waypoint costs follow the formula the community worked out on the GW2 wiki, without guild discounts. In testing they came out a few copper low
 
 ## Why
 
@@ -100,4 +98,4 @@ I wanted to know how many kilometres my characters have actually walked across T
 
 ## License
 
-GPL-3.0. Dear ImGui 1.80 in `nexus/imgui` is MIT licensed, the Nexus and RealTime API headers belong to their authors.
+GPL-3.0. Dear ImGui 1.80 in `nexus/imgui` and nlohmann/json in `nexus/third_party` are MIT licensed, the Nexus and RealTime API headers belong to their authors.
