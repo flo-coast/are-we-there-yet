@@ -40,7 +40,9 @@ if [ "$NEXUS" = yes ]; then
         [ -f nexus/gw2_distance.dll ] || nexus/build.sh
         mkdir -p "$G/addons/gw2-distance"
         install -m644 nexus/icon.png nexus/icon_hover.png "$G/addons/gw2-distance/"
-        install -m644 nexus/gw2_distance.dll "$G/addons/gw2_distance.dll"
+        install -m644 nexus/gw2_distance.dll "$G/addons/gw2_distance.dll.new"
+        sleep 1    # Nexus under Wine notices a rename, not a file written from Linux
+        mv -f "$G/addons/gw2_distance.dll.new" "$G/addons/gw2_distance.dll"
         echo "in-game window installed: enable GW2 Distance in Nexus (Ctrl+O), then Alt+Shift+D"
         echo "  for exact gliding, swimming and deaths also install RealTime API from the Nexus library"
     fi
