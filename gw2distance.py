@@ -1301,7 +1301,7 @@ def cmd_waypoints(st, args):
         print(f"Walked vs ported   {fmt(walked)} on your own feet, mounts and wings vs {fmt(tele)} by waypoint "
               f"({100 * tele / (walked + tele):.0f}% teleported)")
     print("\nFavourite waypoints")
-    for (n, m), k in collections.Counter((w["wp"], w["map"]) for w in wps).most_common(8):
+    for (n, m), k in collections.Counter((w["dest"], w["map"]) for w in wps).most_common(8):
         print(f"  {k:>4}×  {n}  ({m})")
     far = max(wps, key=lambda w: w["metres"] or 0)
     print(f"\nLongest jump  {fmt(far['metres'] or 0)} to {far['dest']} ({far['map']}), {coins(far['cost'])}")
