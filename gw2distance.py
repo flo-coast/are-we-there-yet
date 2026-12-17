@@ -10,6 +10,7 @@
 #   gw2-distance travel        every teleport by kind: waypoints, passes/portals/tomes, home instance, borders
 #   gw2-distance mounts        mount-ups, ride times, swaps, mid-air dismounts
 #   gw2-distance days          per-day averages, top days, weekdays, time of day, streaks, sessions
+#   gw2-distance skills        movement skills: blinks, dodges, leaps and dashes
 #   gw2-distance falls         falls by height, landings, deaths after a fall
 #   gw2-distance heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
 #   gw2-distance probe         live view of the glide/swim detection, for tuning [detect] in config.toml
@@ -327,6 +328,8 @@ class Collector:
         self.dismount_t = -99.0
         self.hopbuf = collections.deque()
         self.hop = None
+        self.movebuf = collections.deque()
+        self.burst = None
         self.fall_watch = None              # after a landing: {pos, rec, t}; a respawn while still = death
 
     @staticmethod
@@ -557,6 +560,7 @@ class Collector:
         if str(s["map_id"]) not in seen_maps:
             seen_maps.append(str(s["map_id"]))
         self.detect_hop(s, t, fresh, c, day)
+        self.detect_moves(s, t, fresh, c, day)
         m = s["mount"]
         prev = self.ride[0] if self.ride else "foot"
         if m != prev:
@@ -575,6 +579,65 @@ class Collector:
             else:
                 self.dismount_t = t
             self.ride = (m, t) if m != "foot" else None
+
+    def add_move(self, c, day, kind, m, combat, secs=0.0):
+        mv = c.setdefault("moves", {}).setdefault(kind, {"n": 0, "m": 0.0, "combat": 0})
+        mv["n"] += 1
+        mv["m"] = round(mv["m"] + m, 1)
+        mv["combat"] += int(combat)
+        day.setdefault("moves", {})[kind] = day.get("moves", {}).get(kind, 0) + 1
+        rec = self.st["records"].setdefault("moves", {})
+        if m > rec.get(kind, {}).get("m", 0):
+            rec[kind] = {"m": round(m, 1), "char": self.sess_rec["char"] if self.sess_rec else "", "when": now_iso(),
+                         "secs": round(secs, 2)}
+
+    def detect_moves(self, s, t, fresh, c, day):
+        """movement skills on foot or swimming: blinks (instant 4-45 m) and bursts (dodge, leap, dash)"""
+        mb = self.movebuf
+        if fresh or s["mount"] != "foot" or (mb and mb[-1][2] != s["map_id"]):
+            mb.clear()
+            self.burst = None
+            if s["mount"] != "foot":
+                return
+        if mb:
+            pt, pp, _, _ = mb[-1]
+            gap = t - pt
+            d = math.dist(pp, s["pos"])
+            if 0 < gap < 0.5 and 4 < d < 45 and d / gap > 60:
+                self.add_move(c, day, "blink", d, s["combat"])
+                mb.clear()                      # the jump isn't a speed for the burst check
+                self.burst = None
+        mb.append((t, s["pos"], s["map_id"], s["combat"]))
+        while mb and t - mb[0][0] > 3.0:
+            mb.popleft()
+        recent = [x for x in mb if t - x[0] <= 0.25]
+        if len(recent) < 2 or recent[-1][0] - recent[0][0] < 0.1:
+            return
+        a, b = recent[0], recent[-1]
+        v = math.hypot(b[1][0] - a[1][0], b[1][2] - a[1][2]) / (b[0] - a[0])
+        vz = (b[1][1] - a[1][1]) / (b[0] - a[0])
+        span = [x for x in mb if 0.5 <= t - x[0] <= 2.5]     # average over 2 s: single steps jitter
+        base = 0.0
+        if len(span) >= 2 and span[-1][0] > span[0][0]:
+            base = sum(math.hypot(q[1][0] - p[1][0], q[1][2] - p[1][2]) for p, q in zip(span, span[1:])) \
+                / (span[-1][0] - span[0][0])
+        limit = max(11.5, 1.4 * base)
+        bu = self.burst
+        if bu is None:
+            if v > limit and vz > -5:
+                self.burst = {"t": t, "pos": a[1], "limit": limit, "combat": s["combat"], "path": 0.0, "last": b[1]}
+            return
+        bu["path"] += math.dist(bu["last"], s["pos"])
+        bu["last"] = s["pos"]
+        bu["combat"] = bu["combat"] or s["combat"]
+        if vz < -5 or t - bu["t"] > 1.5:
+            self.burst = None                   # falling, or a lasting speed change (superspeed)
+        elif v < bu["limit"]:
+            dur = t - bu["t"]
+            self.burst = None
+            if dur >= 0.15 and bu["path"] >= 3:
+                self.add_move(c, day, "dodge-sized" if bu["path"] < 9.5 and dur <= 0.9 else "leap or dash",
+                              bu["path"], bu["combat"], dur)
 
     def detect_hop(self, s, t, fresh, c, day):
         """jumps: a rise from level that peaks and comes down again (foot 0.6-3.5 m, mounts up to 40 m)"""
@@ -1234,7 +1297,7 @@ def classify_jump(j, home):
             near = None
     out = {"map": ti.get("name", ""), "inches": round(inches) if inches is not None else None,
            "metres": round(inches * INCH, 1) if inches is not None else None, "free": False, "dest": ti.get("name", "")}
-    if fm == tm and j["gap"] < 1.0 and math.dist(j["from"][1:], j["to"][1:]) < 150:
+    if fm == tm and j["gap"] < 1.0 and math.dist(j["from"][1:], j["to"][1:]) < 45:
         out["kind"] = "skill teleport"                       # blink, portal, shadowstep: no loading screen
         out["dest"] = "same map"
     elif tm in home:
@@ -1475,6 +1538,47 @@ def cmd_days(st, args):
               f"({longest['char']}, {longest['start'][:10]}, {fmt(longest['m'])}, {len(longest['maps'])} maps)")
 
 
+def cmd_skills(st, args):
+    kinds = ("blink", "dodge-sized", "leap or dash")
+    tot = {k: {"n": 0, "m": 0.0, "combat": 0} for k in kinds}
+    by_char = collections.Counter()
+    combat_s = 0.0
+    for name, c in st["chars"].items():
+        combat_s += c.get("combat_s", 0.0)
+        for k, v in c.get("moves", {}).items():
+            for f in ("n", "m", "combat"):
+                tot[k][f] += v[f]
+            by_char[name] += v["n"]
+    n = sum(v["n"] for v in tot.values())
+    if not n:
+        print("No movement skills seen yet.")
+        return
+    print(f"{'':<14} {'uses':>6} {'distance':>10} {'average':>9} {'in combat':>10}")
+    for k in kinds:
+        v = tot[k]
+        if v["n"]:
+            print(f"{k:<14} {v['n']:>6} {fmt(v['m']):>10} {fmt(v['m'] / v['n']):>9} {100 * v['combat'] / v['n']:>9.0f}%")
+    moved = sum(v["m"] for v in tot.values())
+    foot = sum(per_mount(c).get("foot", 0) for c in st["chars"].values())
+    print(f"\nMovement skills carried you {fmt(moved)}"
+          + (f", {100 * moved / (foot + tot['blink']['m']):.0f}% of your distance on foot" if foot else ""))
+    fights = sum(v["combat"] for v in tot.values())
+    if combat_s > 60:
+        print(f"In combat: {fights / (combat_s / 60):.1f} movement skills per minute of fighting")
+    rec = st.get("records", {}).get("moves", {})
+    for k in kinds:
+        if k in rec:
+            r = rec[k]
+            print(f"Longest {k:<13} {fmt(r['m']):>8}  {r['char']}, {r['when'][:10]}")
+    if len(by_char) > 1:
+        print("\nBy character")
+        for ch, k in by_char.most_common():
+            prof = st["chars"][ch].get("prof") or st.get("api", {}).get(ch, {}).get("prof", "")
+            print(f"  {ch:<22} {k:>5}  {prof if isinstance(prof, str) else ''}")
+    print("\nRead from movement, GW2 doesn't say which skill you used. Blinks = instant jumps of 4-45 m, "
+          "bursts = short spurts well above your current speed (dodge-sized < 9.5 m).")
+
+
 def main():
     global UNIT, UNIT_NAME
     args = sys.argv[1:]
@@ -1490,7 +1594,7 @@ def main():
     fn = {"summary": cmd_summary, "chars": cmd_chars, "speeds": cmd_speeds, "maps": cmd_maps,
           "records": cmd_records, "estimate": cmd_estimate, "live": cmd_live,
           "heatmap": cmd_heatmap, "waypoints": cmd_waypoints, "falls": cmd_falls,
-          "travel": cmd_travel, "mounts": cmd_mounts, "days": cmd_days, "probe": cmd_probe, "water": cmd_water}.get(cmd)
+          "travel": cmd_travel, "skills": cmd_skills, "mounts": cmd_mounts, "days": cmd_days, "probe": cmd_probe, "water": cmd_water}.get(cmd)
     if not fn:
         print(open(__file__).read().split("\nimport")[0].replace("# ", "").replace("#", ""))
         sys.exit(1)
