@@ -46,7 +46,34 @@ DETECT = dict(
     updraft_rise=4.0,         # m/s up for 2 s on foot = updraft or ley line (uphill running stays below)
     sea_level=0.0,            # y of the open water surface in most maps
     swim_below=0.9,           # metres below the surface = swimming
+    run_base=7.47,            # m/s, GW2's 294 units/s on foot
+    swim_base=7.47,           # m/s without swim-speed infusion (assumed, set yours after a swim without it)
 )
+TIERS = [(0.9, "slowed"), (1.1, "normal"), (1.29, "+25%"), (1.42, "swiftness +33%"), (1.85, "other boost"),
+         (9e9, "superspeed")]
+
+
+def steady_speed(win, flat):
+    """mean 3D speed over the window if it held steady (and was level ground when flat), else None"""
+    ch, j = [], 0
+    for k in range(len(win)):
+        while j < len(win) and win[j][0] < win[k][0] + 0.5:
+            j += 1
+        if j < len(win):
+            a, b = win[k][1]["pos"], win[j][1]["pos"]
+            ch.append((math.dist(a, b) / (win[j][0] - win[k][0]), (b[1] - a[1]) / (win[j][0] - win[k][0])))
+    if len(ch) < 8:
+        return None
+    v = sum(c[0] for c in ch) / len(ch)
+    sd = math.sqrt(sum((c[0] - v) ** 2 for c in ch) / len(ch))
+    if v < 1.0 or sd > 0.08 * v or (flat and abs(sum(c[1] for c in ch) / len(ch)) > 0.5):
+        return None
+    return v
+
+
+def tier(v, base):
+    r = v / base
+    return next(name for lim, name in TIERS if r < lim)
 
 
 def load_detect():
@@ -322,10 +349,19 @@ class Collector:
             win = [x for x in self.pending if x[0] <= t0 + h]
             past = [x for x in self.history if x[0] >= t0 - h]
             state = classify(past + win, len(past), self.water)
+            whole = past + win
             t0, raw = self.pending.popleft()
+            gap = t0 - self.history[-1][0] if self.history else 0.0
             self.history.append((t0, raw))
             self.last_state = state
             v = self.step(dict(raw, mount=state), t0)
+            if state in ("foot", "swim") and 0 < gap < 0.5:
+                sv = steady_speed(whole, flat=state == "foot")
+                if sv:
+                    c = self.st["chars"][raw["char"]]
+                    hist = c.setdefault("speedhist", {}).setdefault(state, {})
+                    k = f"{round(sv * 4) / 4:.2f}"
+                    hist[k] = round(hist.get(k, 0.0) + gap, 2)
         while self.history and self.history[0][0] < t - 2 * h - 1:
             self.history.popleft()
         if s is None:
@@ -536,7 +572,7 @@ def secs(c, idx=2):
 
 
 def hours(s):
-    return f"{s / 3600:.1f} h"
+    return f"{s / 3600:.1f} h" if s >= 3600 else f"{s / 60:.0f} min" if s >= 60 else f"{s:.0f} s"
 
 
 def week(st):
@@ -650,6 +686,30 @@ def cmd_speeds(st, args):
         print(f"{mount:<14} {speed(calm[0], calm[1]):>14} {speed(fight[0], fight[1]):>11} "
               f"{speed(top.get(mount, 0), 1):>10} {100 * moving / present if present else 0:>7.0f}%")
     print("\nspeeds are averages while moving; 'moving' = share of the time spent not standing still")
+    load_detect()
+    for state, base in (("foot", DETECT["run_base"]), ("swim", DETECT["swim_base"])):
+        hist = collections.Counter()
+        for c in st["chars"].values():
+            hist.update({float(k): v for k, v in c.get("speedhist", {}).get(state, {}).items()})
+        tot = sum(hist.values())
+        if tot < 5:
+            continue
+        avg = sum(k * v for k, v in hist.items()) / tot
+        print(f"\nSpeed boosts {'on foot' if state == 'foot' else 'swimming'}  ({hours(tot)} of steady movement, "
+              f"average {avg:.2f} m/s = {100 * (avg / base - 1):+.0f}% over base {base:.2f})")
+        tiers = collections.Counter()
+        for k, v in hist.items():
+            if state == "swim":           # infusions come in many sizes, so plain steps of 10%
+                pct = round((k / base - 1) * 10) * 10
+                tiers["base speed" if pct == 0 else f"{pct:+d}%"] += v
+            else:
+                tiers[tier(k, base)] += v
+        order = [n for _, n in TIERS] if state == "foot" else sorted(tiers, key=lambda n: 0 if n == "base speed" else int(n[:-1]))
+        for name in order:
+            if tiers[name]:
+                print(f"  {name:<16} {100 * tiers[name] / tot:5.1f}%  {bar(tiers[name], tot)}")
+    print("\nBoosts are read from speed, GW2 doesn't report buffs. Only steady stretches count"
+          " (level ground on foot), so jumps, slopes and turns don't skew it.")
 
 
 def cmd_maps(st, args):
