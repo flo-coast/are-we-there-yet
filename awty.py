@@ -360,6 +360,12 @@ class Collector:
         self.hop = None
         self.movebuf = collections.deque()
         self.burst = None
+        self.skill_spans = collections.deque()  # (start, end) raw times of movement skills
+        if not self.st.get("top_v2"):           # older top speeds on foot/swimming included leaps and falls
+            for c in self.st["chars"].values():
+                for m in ("foot", "swim"):
+                    c["top"].pop(m, None)
+            self.st["top_v2"] = True
         self.adir = addon_dir()
         self.rt_mtime, self.rt_flags, self.rt_prev = None, None, None
         self.ui_at = 0.0
@@ -517,8 +523,11 @@ class Collector:
         span = t - self.window[0][0] if self.window else 0
         if span >= 0.8:
             v = sum(x for _, x in list(self.window)[1:]) / span    # first entry is before the span
-            if v > c["top"].get(s["mount"], 0.0):
-                c["top"][s["mount"]] = round(v, 2)
+            m = s["mount"]
+            clean = m not in ("foot", "swim") or not (self.fall or self.skill_near(t - 1.0, t))
+            if clean and v > c["top"].get(m, 0.0):
+                c["top"][m] = round(v, 2)
+                c.setdefault("top_at", {})[m] = {"when": now_iso(), "map": str(s["map_id"])}
         rec = self.st["records"]
         if self.stretch > rec.get("stretch", {}).get("m", 0):
             rec["stretch"] = {"m": round(self.stretch, 1), "char": s["char"], "when": now_iso()}
@@ -640,6 +649,12 @@ class Collector:
             rec[kind] = {"m": round(m, 1), "char": self.sess_rec["char"] if self.sess_rec else "", "when": now_iso(),
                          "secs": round(secs, 2)}
 
+    def skill_near(self, a, b):
+        """was a movement skill (or any speed burst) going on between raw times a and b?"""
+        while self.skill_spans and self.skill_spans[0][1] < a - 10:
+            self.skill_spans.popleft()
+        return any(x0 <= b and x1 >= a for x0, x1 in self.skill_spans)
+
     def detect_moves(self, s, t, fresh, c, day):
         """movement skills on foot or swimming: blinks (instant 4-45 m) and bursts (dodge, leap, dash)"""
         mb = self.movebuf
@@ -654,6 +669,7 @@ class Collector:
             d = math.dist(pp, s["pos"])
             if 0 < gap < 0.5 and 4 < d < 45 and d / gap > 60:
                 self.add_move(c, day, "blink", d, s["combat"])
+                self.skill_spans.append((t - 0.3, t + 0.3))
                 mb.clear()                      # the jump isn't a speed for the burst check
                 self.burst = None
         mb.append((t, s["pos"], s["map_id"], s["combat"]))
@@ -675,6 +691,7 @@ class Collector:
         if bu is None:
             if v > limit and vz > -5:
                 self.burst = {"t": t, "pos": a[1], "limit": limit, "combat": s["combat"], "path": 0.0, "last": b[1]}
+                self.skill_spans.append([t - 0.3, t + 2.0])     # closed properly when the burst ends
             return
         bu["path"] += math.dist(bu["last"], s["pos"])
         bu["last"] = s["pos"]
@@ -684,6 +701,8 @@ class Collector:
         elif v < bu["limit"]:
             dur = t - bu["t"]
             self.burst = None
+            if self.skill_spans and isinstance(self.skill_spans[-1], list):
+                self.skill_spans[-1][1] = t + 0.3
             if dur >= 0.15 and bu["path"] >= 3:
                 self.add_move(c, day, "dodge-sized" if bu["path"] < 9.5 and dur <= 0.9 else "leap or dash",
                               bu["path"], bu["combat"], dur)
@@ -1067,13 +1086,32 @@ def cmd_records(st, args):
         print(f"Longest non-stop     {fmt(r['m']):>10}  {r['char']}, {r['when'][:10]}")
     best = max(((v, k, n) for n, c in st["chars"].items() for k, v in c["top"].items()), default=None)
     if best:
-        print(f"Fastest              {speed(best[0], 1):>10}  {best[2]} on {best[1]}")
+        print(f"Fastest              {speed(best[0], 1):>10}  {best[0] * 3.6:.0f} km/h, {best[2]} on {best[1]}"
+              f"{where_when(st, st['chars'][best[2]], best[1])}")
     if "dive" in rec:
         r = rec["dive"]
         print(f"Deepest dive         {fmt(r['m']):>10}  {r['char']}, {st.get('map_names', {}).get(r['map'], 'map ' + r['map'])}")
     climb = max(st["chars"].items(), key=lambda kv: kv[1]["climb"], default=None)
     if climb:
         print(f"Most climbed         {fmt(climb[1]['climb']):>10}  {climb[0]}")
+
+
+def where_when(st, c, mount):
+    at = c.get("top_at", {}).get(mount)
+    if not at:
+        return ""
+    return f", {st.get('map_names', {}).get(at['map']) or 'map ' + at['map']}, {at['when'][:16].replace('T', ' ')}"
+
+
+def speed_records(st):
+    """[(mount, m/s, character, where/when)] best per mount over all characters"""
+    best = {}
+    for n, c in st["chars"].items():
+        for m, v in c["top"].items():
+            if v > best.get(m, (0,))[0]:
+                best[m] = (v, n)
+    return [(m, v, n, where_when(st, st["chars"][n], m).lstrip(", ")) for m, (v, n) in
+            sorted(best.items(), key=lambda kv: -kv[1][0])]
 
 
 def cmd_estimate(st, args):

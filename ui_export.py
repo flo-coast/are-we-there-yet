@@ -331,7 +331,8 @@ def tab_records(st, a):
             rows.append((label, f"{g.fmt(rec[k]['m'])}  {rec[k]['char']}"))
     best = max(((v, k, n) for n, c in st["chars"].items() for k, v in c["top"].items()), default=None)
     if best:
-        rows.append(("fastest", f"{g.speed(best[0], 1)}  {best[2]} on {best[1]}"))
+        rows.append(("fastest", f"{g.speed(best[0], 1)} ({best[0] * 3.6:.0f} km/h)  {best[2]} on {best[1]}"
+                                f"{g.where_when(st, st['chars'][best[2]], best[1])}"))
     if "dive" in rec:
         rows.append(("deepest dive", f"{g.fmt(rec['dive']['m'])}  {rec['dive']['char']}"))
     climb = max(st["chars"].items(), key=lambda kv_: kv_[1]["climb"], default=None)
@@ -347,7 +348,14 @@ def tab_records(st, a):
     if wps:
         far = max(wps, key=lambda w: w["metres"] or 0)
         rows.append(("longest waypoint jump", f"{g.fmt(far['metres'] or 0)}  to {far['dest']}"))
-    return [kv(rows)] if rows else [text("No records yet.")]
+    out = [kv(rows)] if rows else [text("No records yet.")]
+    sr = g.speed_records(st)
+    if sr:
+        out.append(head("Speed records"))
+        out.append(table(["", "top speed", "km/h", "character", "where, when"],
+                         [[m, g.speed(v, 1), f"{v * 3.6:.0f}", n, ww] for m, v, n, ww in sr]))
+        out.append(text("Fastest full second. On foot and swimming without leaps, dashes, blinks and falls."))
+    return out
 
 
 def only_char(st, name):
