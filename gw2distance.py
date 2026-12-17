@@ -6,6 +6,7 @@
 #   gw2-distance daemon        collect (runs as a user service, idles while GW2 isn't running)
 #   gw2-distance [summary]     overall, today, mounts, game modes, speeds, characters
 #   gw2-distance chars|maps|speeds|records|estimate [--now]|live
+#   gw2-distance waypoints     waypoint uses, teleported distance, estimated costs
 #   gw2-distance heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
 #   gw2-distance probe         live view of the glide/swim detection, for tuning [detect] in config.toml
 #   gw2-distance water here [radius]|none|reset|list    lakes above sea level, maps without sea
@@ -42,7 +43,7 @@ DETECT = dict(
     glide_sink_min=0.7,       # m/s down, slower is walking/standing
     glide_sink_max=5.5,       # m/s down, faster is falling
     glide_sink_std=0.35,      # gliding sinks evenly, terrain is bumpy
-    updraft_rise=1.5,         # m/s up for 2 s on foot = updraft or ley line
+    updraft_rise=4.0,         # m/s up for 2 s on foot = updraft or ley line (uphill running stays below)
     sea_level=0.0,            # y of the open water surface in most maps
     swim_below=0.9,           # metres below the surface = swimming
 )
@@ -88,6 +89,8 @@ def classify(win, i, water):
     lvl = surface(water, s["map_id"], x, z)
     if lvl is not None and y < lvl - DETECT["swim_below"]:
         return "swim"
+    if any(x[1]["mount"] != "foot" for x in win):
+        return "foot"                       # mounting or dismounting, the momentum isn't wings
     vh, vz = [], []
     for (t0, a), (t1, b) in zip(win, win[1:]):
         gap = t1 - t0
@@ -101,7 +104,17 @@ def classify(win, i, water):
     if len(vz) < 12:
         return "foot"
     mh, mz = sum(vh) / len(vh), sum(vz) / len(vz)
-    sd = math.sqrt(sum((v - mz) ** 2 for v in vz) / len(vz))
+    # evenness over half-second pieces: single 0.1 s steps jitter with the game's frame timing
+    chunks, j = [], 0
+    for k in range(len(win)):
+        while j < len(win) and win[j][0] < win[k][0] + 0.5:
+            j += 1
+        if j < len(win):
+            chunks.append((win[j][1]["pos"][1] - win[k][1]["pos"][1]) / (win[j][0] - win[k][0]))
+    if len(chunks) < 5:
+        return "foot"
+    cz = sum(chunks) / len(chunks)
+    sd = math.sqrt(sum((v - cz) ** 2 for v in chunks) / len(chunks))
     if mh >= DETECT["glide_min_h"] and DETECT["glide_sink_min"] <= -mz <= DETECT["glide_sink_max"] \
             and sd <= DETECT["glide_sink_std"]:
         return "glide"
@@ -268,6 +281,7 @@ class Collector:
         self.heat_at = time.monotonic()
         self.water, self.water_mtime, self.water_at = {}, None, -99.0
         self.last_state = "foot"
+        self.seen = None                    # (char, map, map_type, pos, t) of the last raw sample
 
     @staticmethod
     def load_heat():
@@ -417,6 +431,19 @@ class Collector:
             rec["session"] = {"m": round(self.session["m"], 1), "char": s["char"], "when": now_iso()}
         return d / gap
 
+    def note_jump(self, s, t):
+        """log map changes and in-map jumps; `waypoints` decides later which of them were waypoints"""
+        old, self.seen = self.seen, (s["char"], s["map_id"], s["map_type"], s["pos"], t)
+        if not old or old[0] != s["char"] or t - old[4] > 180:
+            return
+        gap = t - old[4]
+        d = math.dist(old[3], s["pos"])
+        if old[1] == s["map_id"] and not (d > 25 and (gap > 1.0 or d / max(gap, 0.01) > TELEPORT)):
+            return
+        self.st.setdefault("jumps", []).append({
+            "when": now_iso(), "char": s["char"], "gap": round(gap, 1),
+            "from": [old[1], *(round(v, 1) for v in old[3])], "to": [s["map_id"], *(round(v, 1) for v in s["pos"])]})
+
     def write_live(self, s, v):
         try:
             os.makedirs(os.path.dirname(LIVE), exist_ok=True)
@@ -450,9 +477,13 @@ class Collector:
                 if t - last_live > 5:
                     self.write_live(None, 0)
                     last_live = t
+                if self.link.mem is None:
+                    self.seen = None
                 stop.wait(5 if self.link.mem is None else 0.5)
                 continue
             self.check_water(t)
+            with self.lock:
+                self.note_jump(s, t)
             with self.lock:
                 speeds.append(self.feed(s, t))
             if t - last_live > 1:
@@ -911,6 +942,109 @@ def cmd_water(st, args):
     json.dump(water, open(WATER, "w"), indent=1)
 
 
+# ---------------------------------------------------------------- waypoints
+
+WP_RADIUS = 20.0                   # metres; you land this close to the waypoint
+INCH = 0.0254
+
+
+def map_info(mid):
+    return cached_json(f"{CACHE}/maps/{mid}.json", f"maps/{mid}")
+
+
+def map_waypoints(mid):
+    info = map_info(mid)
+    url = (f"continents/{info['continent_id']}/floors/{info.get('default_floor', 1)}/regions/"
+           f"{info['region_id']}/maps/{mid}")
+    d = cached_json(f"{CACHE}/poi/{mid}.json", url)
+    return [(p.get("name", "?"), p["coord"]) for p in d.get("points_of_interest", {}).values()
+            if p.get("type") == "waypoint"]
+
+
+def to_continent(info, x, z):
+    (mx0, my0), (mx1, my1) = info["map_rect"]
+    (cx0, cy0), (cx1, cy1) = info["continent_rect"]
+    return (cx0 + (x / INCH - mx0) / (mx1 - mx0) * (cx1 - cx0),
+            cy0 + (my1 - z / INCH) / (my1 - my0) * (cy1 - cy0))
+
+
+def wp_cost(level, inches):
+    """copper, the community fit from the GW2 wiki: C1 * (0.78 + max(0, 0.0003/24 * (d - 14400))) + C2"""
+    level = level or 80
+    c1 = 0.5823 * level + 3.4177
+    c2 = max(0.0, 2 * level - 60)
+    return round(c1 * (0.78 + max(0.0, 0.0003 / 24 * (inches - 14400))) + c2)
+
+
+def coins(c):
+    g, s_, cu = c // 10000, c // 100 % 100, c % 100
+    return (f"{g}g " if g else "") + (f"{s_}s " if g or s_ else "") + f"{cu}c"
+
+
+def resolve_jumps(st):
+    """[{when, char, wp, map, metres, cost}] for jumps that landed on a waypoint (cached per jump)"""
+    cache_p = f"{CACHE}/jumps.json"
+    try:
+        cache = json.load(open(cache_p))
+    except (OSError, ValueError):
+        cache = {}
+    out, dirty = [], False
+    for j in st.get("jumps", []):
+        key = f"{j['when']}|{j['char']}|{j['to']}"
+        if key not in cache:
+            try:
+                fi, ti = map_info(j["from"][0]), map_info(j["to"][0])
+                tc = to_continent(ti, j["to"][1], j["to"][3])
+                near = min(((math.dist(tc, c), n) for n, c in map_waypoints(j["to"][0])), default=None)
+                per_unit = (ti["map_rect"][1][0] - ti["map_rect"][0][0]) / \
+                           (ti["continent_rect"][1][0] - ti["continent_rect"][0][0])   # inches per continent unit
+                if not near or near[0] * per_unit * INCH > WP_RADIUS or fi["continent_id"] != ti["continent_id"]:
+                    cache[key] = None
+                else:
+                    fc = to_continent(fi, j["from"][1], j["from"][3])
+                    inches = math.dist(fc, tc) * per_unit
+                    free = ti["continent_id"] == 2 or ti.get("type") in (
+                        "Pvp", "GvG", "BlueHome", "RedHome", "GreenHome", "Center", "EdgeOfTheMists")
+                    cache[key] = {"wp": near[1], "map": ti.get("name", ""), "metres": round(inches * INCH, 1),
+                                  "inches": round(inches), "free": free}
+                dirty = True
+            except Exception:
+                continue                    # offline: try again next time
+        r = cache[key]
+        if r:
+            lvl = st.get("api", {}).get(j["char"], {}).get("level")
+            out.append(dict(r, when=j["when"], char=j["char"], cost=0 if r["free"] else wp_cost(lvl, r["inches"])))
+    if dirty:
+        os.makedirs(CACHE, exist_ok=True)
+        json.dump(cache, open(cache_p, "w"))
+    return out
+
+
+def cmd_waypoints(st, args):
+    wps = resolve_jumps(st)
+    if not wps:
+        print("No waypoint use recorded yet.")
+        return
+    walked = sum(total(c) for c in st["chars"].values())
+    tele = sum(w["metres"] for w in wps)
+    cost = sum(w["cost"] for w in wps)
+    td = [w for w in wps if w["when"][:10] == today()]
+    print(f"Waypoints used     {len(wps)}   (today {len(td)})")
+    print(f"Teleported         {fmt(tele)}   average {fmt(tele / len(wps))} per jump")
+    print(f"Cost (estimated)   {coins(cost)}   average {coins(cost // len(wps))}   today {coins(sum(w['cost'] for w in td))}")
+    if walked:
+        print(f"Walked vs ported   {fmt(walked)} on your own feet, mounts and wings vs {fmt(tele)} by waypoint "
+              f"({100 * tele / (walked + tele):.0f}% teleported)")
+    print("\nFavourite waypoints")
+    for (n, m), k in collections.Counter((w["wp"], w["map"]) for w in wps).most_common(8):
+        print(f"  {k:>4}×  {n}  ({m})")
+    print("\nBy character")
+    for ch, k in collections.Counter(w["char"] for w in wps).most_common():
+        mine = [w for w in wps if w["char"] == ch]
+        print(f"  {ch:<22} {k:>4}×  {fmt(sum(w['metres'] for w in mine)):>9}  {coins(sum(w['cost'] for w in mine))}")
+    print("\nCosts use the wiki's level × distance fit, without guild or other discounts, so expect a few copper off.")
+
+
 def main():
     global UNIT, UNIT_NAME
     args = sys.argv[1:]
@@ -925,7 +1059,7 @@ def main():
         return
     fn = {"summary": cmd_summary, "chars": cmd_chars, "speeds": cmd_speeds, "maps": cmd_maps,
           "records": cmd_records, "estimate": cmd_estimate, "live": cmd_live,
-          "heatmap": cmd_heatmap, "probe": cmd_probe, "water": cmd_water}.get(cmd)
+          "heatmap": cmd_heatmap, "waypoints": cmd_waypoints, "probe": cmd_probe, "water": cmd_water}.get(cmd)
     if not fn:
         print(open(__file__).read().split("\nimport")[0].replace("# ", "").replace("#", ""))
         sys.exit(1)
