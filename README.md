@@ -56,7 +56,7 @@ The same text is in the How it works tab in game and in the app.
 
 ### Just the addon, Windows or Linux
 
-Get `awty.dll` from the [latest release](https://github.com/flo-coast/are-we-there-yet/releases), put it in the `addons` folder of your GW2 install, open Nexus with Ctrl+O and load Are We There Yet? under Addons. Alt+Shift+D opens the big window, Alt+Shift+M shows or hides the small live display. That one can be dragged anywhere, a click opens the big window. Nexus keeps the addon up to date from the releases here.
+Get `awty.dll` from the [latest release](https://github.com/flo-coast/are-we-there-yet/releases), put it in the `addons` folder of your GW2 install, open Nexus with Ctrl+O and load Are We There Yet? under Addons. Alt+Shift+D opens the big window, Alt+Shift+M shows or hides the small live display, so does the checkbox at the top of the big window. The small display can be dragged anywhere, a click opens the big window, a right-click lets you lock or hide it. Nexus keeps the addon up to date from the releases here.
 
 ### On Linux with the tracker and the desktop app
 
@@ -87,6 +87,7 @@ awty probe      live view of the glide and swim detection
 ## Good to know
 
 - The addon on its own has no heatmaps and no lifetime estimate yet, those come with the Linux tracker
+- Found a bug or a number that looks wrong? [Open an issue](https://github.com/flo-coast/are-we-there-yet/issues/new/choose), or use Report a bug in the addon's options or under How it works
 - Nothing is uploaded anywhere. The addon keeps its data in `addons/awty/stats.json`, the Linux tracker in `~/.local/share/awty`
 - If a lake sits above sea level, stand at its waterline and run `awty water here 300`, so swimming there gets counted
 - Gliding and swimming without RealTime API are guesses from movement. They hold up well in testing but a perfectly steady slope can still fool it now and then

@@ -6,6 +6,7 @@
 // Nothing is sent anywhere and nothing in the game is changed or automated.
 #include <windows.h>
 #include <winhttp.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -35,6 +36,11 @@ volatile bool running = false;
 bool showMain = false;
 bool showMini = true;
 bool lockMini = false;
+const char* ISSUES = "https://github.com/flo-coast/are-we-there-yet/issues/new/choose";
+
+void reportBug() {                                      // opens the bug report page in the default browser
+    ShellExecuteA(nullptr, "open", ISSUES, nullptr, nullptr, SW_SHOWNORMAL);
+}
 float refreshSec = 0.25f;                      // how often the live numbers are read
 const float REFRESH[] = {0.1f, 0.25f, 0.5f, 1.0f, 2.0f};
 bool loggedOnce = false;
@@ -267,6 +273,12 @@ void render() {
             if (ImGui::IsWindowHovered() && ImGui::IsMouseReleased(0) &&
                 ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 16.0f)
                 showMain = !showMain;
+            if (ImGui::BeginPopupContextWindow("mini menu")) {
+                if (ImGui::MenuItem("Open statistics", nullptr, showMain)) showMain = !showMain;
+                if (ImGui::MenuItem("Lock in place", nullptr, lockMini)) { lockMini = !lockMini; saveSettings(); }
+                if (ImGui::MenuItem("Hide")) { showMini = false; saveSettings(); }
+                ImGui::EndPopup();
+            }
         }
         ImGui::End();
     }
@@ -282,6 +294,8 @@ void render() {
             refreshSec = REFRESH[sel];
             saveSettings();
         }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("small display", &showMini)) saveSettings();
         if (!companion && !charNames.empty()) {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(200);
@@ -301,6 +315,11 @@ void render() {
                 if (ImGui::BeginTabItem(tabs[t].name.c_str())) {
                     ImGui::BeginChild("scroll");
                     for (size_t i = 0; i < tabs[t].blocks.size(); ++i) drawBlock(tabs[t].blocks[i], (int)i);
+                    if (tabs[t].name == "How it works") {
+                        ImGui::Spacing();
+                        ImGui::TextColored(DIM, "A number looks wrong or something broke?");
+                        if (ImGui::Button("Report a bug")) reportBug();
+                    }
                     ImGui::EndChild();
                     ImGui::EndTabItem();
                 }
@@ -356,7 +375,10 @@ void options() {
     if (ImGui::Checkbox("Show the small live display", &showMini)) saveSettings();
     if (ImGui::Checkbox("Lock the small display in place", &lockMini)) saveSettings();
     if (ImGui::Checkbox("Show the statistics window", &showMain)) saveSettings();
-    ImGui::TextColored(DIM, "Drag the small display anywhere to move it, click it to open the statistics.");
+    if (ImGui::Button("Report a bug")) reportBug();
+    ImGui::SameLine();
+    ImGui::TextColored(DIM, "opens the GitHub issues page in your browser");
+    ImGui::TextColored(DIM, "Drag the small display anywhere to move it, click it to open the statistics, right-click it for more.");
     ImGui::TextColored(DIM, "Hotkeys: Alt+Shift+D window, Alt+Shift+M small display (change them in Nexus keybinds).");
     ImGui::TextColored(DIM, rt ? "RTAPI found: gliding, swimming, downed and deaths are exact."
                                : "Install RealTime API from the Nexus library for exact gliding, swimming and deaths.");
@@ -558,7 +580,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef() {
     def.Signature = 0x5D1A7C42;          // random, not a library addon
     def.APIVersion = NEXUS_API_VERSION;
     def.Name = "Are We There Yet?";
-    def.Version = {0, 10, 1, 0};
+    def.Version = {0, 10, 2, 0};
     def.Author = "flo-coast";
     def.Description = "How far you move: mounts, gliding, swimming, waypoints, movement skills, falls, days. "
                       "RealTime API makes gliding, swimming and deaths exact.";

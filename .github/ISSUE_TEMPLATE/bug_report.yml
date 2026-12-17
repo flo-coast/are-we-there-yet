@@ -1,0 +1,42 @@
+name: Bug or wrong number
+description: Something broke, or a number looks off
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you saw and what you expected instead. A screenshot of the window helps a lot.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown in Nexus under Addons, for example 0.10.2
+    validations:
+      required: true
+  - type: dropdown
+    id: setup
+    attributes:
+      label: Setup
+      options:
+        - Addon on Windows
+        - Addon on Linux
+        - Addon plus the Linux tracker
+    validations:
+      required: true
+  - type: dropdown
+    id: rtapi
+    attributes:
+      label: Is RealTime API installed in Nexus?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+  - type: textarea
+    id: log
+    attributes:
+      label: Nexus log
+      description: Optional. The lines with awty from addons/Nexus/Nexus.log
+      render: text

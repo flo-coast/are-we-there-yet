@@ -25,5 +25,5 @@ with open("icons.inc", "w") as f:
 PY
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -shared -static -static-libgcc -static-libstdc++ -s \
     -Wall -Wno-unknown-pragmas -Wno-class-memaccess -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -o awty.dll \
-    awty.cpp imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_widgets.cpp imgui/imgui_tables.cpp -lwinhttp
+    awty.cpp imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_widgets.cpp imgui/imgui_tables.cpp -lwinhttp -lshell32
 echo "built $(pwd)/awty.dll"
