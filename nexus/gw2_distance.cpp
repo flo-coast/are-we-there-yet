@@ -1,0 +1,362 @@
+// gw2-distance for Nexus: shows the statistics of the gw2-distance tracker in game.
+// The tracker is a separate program on Linux that reads MumbleLink. It writes addons/gw2-distance/ui.txt
+// (all tabs) and live.txt (one line, every second); this addon only draws them with Nexus' ImGui.
+// If Raidcore's RTAPI addon is loaded, it also writes rt.txt ten times a second: the character state flags
+// (alive, downed, swimming, underwater, gliding), so the tracker knows them exactly instead of guessing.
+// Nothing is sent anywhere and nothing in the game is changed or automated.
+#include <windows.h>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "imgui/imgui.h"
+#include "Nexus.h"
+#include "RTAPI.h"
+
+namespace {
+
+AddonAPI_t* api = nullptr;
+RealTimeData* rt = nullptr;
+NexusLinkData_t* nexus = nullptr;
+std::string dir;
+HANDLE thread = nullptr;
+volatile bool running = false;
+
+bool showMain = false;
+bool showMini = true;
+const char* WINDOW = "GW2 Distance";
+const char* KB_TOGGLE = "KB_GW2DIST_TOGGLE";
+const char* KB_MINI = "KB_GW2DIST_MINI";
+
+struct Block {
+    char kind;                                  // H head, T text, K key/value, B bars, R table
+    std::vector<std::vector<std::string>> rows;  // R: first row is the header
+};
+struct Tab {
+    std::string name;
+    std::vector<Block> blocks;
+};
+std::vector<Tab> tabs;
+std::vector<std::string> live;                 // char, state, combat, speed, session, today
+FILETIME uiStamp{}, liveStamp{};
+DWORD lastCheck = 0;
+
+std::vector<std::string> split(const std::string& s) {
+    std::vector<std::string> out;
+    size_t a = 0;
+    for (;;) {
+        size_t b = s.find('\t', a);
+        out.push_back(s.substr(a, b == std::string::npos ? std::string::npos : b - a));
+        if (b == std::string::npos) break;
+        a = b + 1;
+    }
+    return out;
+}
+
+bool changed(const std::string& path, FILETIME& stamp) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &d)) return false;
+    if (CompareFileTime(&d.ftLastWriteTime, &stamp) == 0) return false;
+    stamp = d.ftLastWriteTime;
+    return true;
+}
+
+std::string slurp(const std::string& path) {
+    std::string s;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+        fclose(f);
+    }
+    return s;
+}
+
+void parseUi(const std::string& text) {
+    std::vector<Tab> out;
+    Block* open = nullptr;                     // the K/B/R block lines are being added to
+    size_t a = 0;
+    while (a < text.size()) {
+        size_t b = text.find('\n', a);
+        std::string line = text.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        a = b == std::string::npos ? text.size() : b + 1;
+        if (line.empty()) continue;
+        std::vector<std::string> f = split(line);
+        const std::string& k = f[0];
+        if (k == "TAB") {
+            out.push_back({f.size() > 1 ? f[1] : "?", {}});
+            open = nullptr;
+            continue;
+        }
+        if (out.empty()) continue;
+        auto& blocks = out.back().blocks;
+        f.erase(f.begin());
+        if (k == "H" || k == "T") {
+            blocks.push_back({k[0], {f}});
+            open = nullptr;
+        } else if (k == "K" || k == "B") {
+            if (!open || open->kind != k[0]) {
+                blocks.push_back({k[0], {}});
+                open = &blocks.back();
+            }
+            open->rows.push_back(f);
+        } else if (k == "TH") {
+            blocks.push_back({'R', {f}});
+            open = &blocks.back();
+        } else if (k == "TR" && open && open->kind == 'R') {
+            open->rows.push_back(f);
+        } else if (k == "KE" || k == "TE") {
+            open = nullptr;
+        }
+    }
+    tabs.swap(out);
+}
+
+void refresh() {
+    DWORD now = GetTickCount();
+    if (now - lastCheck < 1000) return;
+    lastCheck = now;
+    if (changed(dir + "\\ui.txt", uiStamp)) parseUi(slurp(dir + "\\ui.txt"));
+    if (changed(dir + "\\live.txt", liveStamp)) {
+        std::string s = slurp(dir + "\\live.txt");
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        live = s == "-" ? std::vector<std::string>{} : split(s);
+    }
+}
+
+const ImVec4 GOLD(0.95f, 0.78f, 0.35f, 1.0f);
+const ImVec4 DIM(0.70f, 0.70f, 0.70f, 1.0f);
+
+void drawBlock(const Block& b, int id) {
+    ImGui::PushID(id);
+    switch (b.kind) {
+    case 'H':
+        ImGui::Spacing();
+        ImGui::TextColored(GOLD, "%s", b.rows[0].empty() ? "" : b.rows[0][0].c_str());
+        ImGui::Separator();
+        break;
+    case 'T':
+        ImGui::TextWrapped("%s", b.rows[0].empty() ? "" : b.rows[0][0].c_str());
+        break;
+    case 'K':
+        if (ImGui::BeginTable("kv", 2, ImGuiTableFlags_SizingFixedFit)) {
+            for (auto& r : b.rows) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextColored(DIM, "%s", r.size() > 0 ? r[0].c_str() : "");
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(r.size() > 1 ? r[1].c_str() : "");
+            }
+            ImGui::EndTable();
+        }
+        break;
+    case 'B':
+        if (ImGui::BeginTable("bars", 2, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn("bar", ImGuiTableColumnFlags_WidthStretch);
+            for (auto& r : b.rows) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(r.size() > 0 ? r[0].c_str() : "");
+                ImGui::TableNextColumn();
+                float f = r.size() > 1 ? (float)atof(r[1].c_str()) : 0.0f;
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.85f, 0.62f, 0.20f, 0.85f));
+                ImGui::ProgressBar(f, ImVec2(-1.0f, 0.0f), r.size() > 2 ? r[2].c_str() : "");
+                ImGui::PopStyleColor();
+            }
+            ImGui::EndTable();
+        }
+        break;
+    case 'R': {
+        int cols = b.rows.empty() ? 0 : (int)b.rows[0].size();
+        if (cols > 0 && ImGui::BeginTable("t", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                          ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable)) {
+            for (auto& h : b.rows[0]) ImGui::TableSetupColumn(h.c_str());
+            ImGui::TableHeadersRow();
+            for (size_t i = 1; i < b.rows.size(); ++i) {
+                ImGui::TableNextRow();
+                for (int c = 0; c < cols; ++c) {
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(c < (int)b.rows[i].size() ? b.rows[i][c].c_str() : "");
+                }
+            }
+            ImGui::EndTable();
+        }
+        break;
+    }
+    }
+    ImGui::PopID();
+}
+
+void render() {
+    if (!api) return;
+    refresh();
+    if (nexus && !nexus->IsGameplay) return;
+    if (showMini) {
+        ImGui::SetNextWindowBgAlpha(0.55f);
+        ImGui::SetNextWindowPos(ImVec2(20, 300), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("GW2 Distance mini", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoCollapse)) {
+            if (live.size() >= 6) {
+                ImGui::TextColored(GOLD, "%s", live[1].c_str());
+                ImGui::SameLine();
+                ImGui::Text("%s m/s%s", live[3].c_str(), live[2] == "1" ? "  (combat)" : "");
+                ImGui::TextColored(DIM, "session %s   today %s", live[4].c_str(), live[5].c_str());
+            } else {
+                ImGui::TextColored(DIM, "gw2-distance: tracker not running");
+            }
+            if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(0)) showMain = !showMain;
+        }
+        ImGui::End();
+    }
+    if (!showMain) return;
+    ImGui::SetNextWindowSize(ImVec2(560, 520), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(WINDOW, &showMain)) {
+        if (tabs.empty()) {
+            ImGui::TextWrapped("No data yet. The gw2-distance tracker on your PC writes it while you play. "
+                               "Is it running? (systemctl --user status gw2-distance)");
+        } else if (ImGui::BeginTabBar("tabs")) {
+            for (size_t t = 0; t < tabs.size(); ++t) {
+                if (ImGui::BeginTabItem(tabs[t].name.c_str())) {
+                    ImGui::BeginChild("scroll");
+                    for (size_t i = 0; i < tabs[t].blocks.size(); ++i) drawBlock(tabs[t].blocks[i], (int)i);
+                    ImGui::EndChild();
+                    ImGui::EndTabItem();
+                }
+            }
+            ImGui::EndTabBar();
+        }
+    }
+    ImGui::End();
+}
+
+void saveSettings() {
+    if (FILE* f = fopen((dir + "\\settings.txt").c_str(), "wb")) {
+        fprintf(f, "mini %d\nmain %d\n", showMini ? 1 : 0, showMain ? 1 : 0);
+        fclose(f);
+    }
+}
+
+void loadSettings() {
+    if (FILE* f = fopen((dir + "\\settings.txt").c_str(), "rb")) {
+        char key[32];
+        int v;
+        while (fscanf(f, "%31s %d", key, &v) == 2) {
+            if (!strcmp(key, "mini")) showMini = v != 0;
+            if (!strcmp(key, "main")) showMain = v != 0;
+        }
+        fclose(f);
+    }
+}
+
+void options() {
+    ImGui::TextColored(GOLD, "GW2 Distance");
+    if (ImGui::Checkbox("Show the small live display", &showMini)) saveSettings();
+    if (ImGui::Checkbox("Show the statistics window", &showMain)) saveSettings();
+    ImGui::TextColored(DIM, "Hotkeys: Alt+Shift+D window, Alt+Shift+M small display (change them in Nexus keybinds).");
+    ImGui::TextColored(DIM, rt ? "RTAPI found: gliding, swimming, downed and deaths are exact."
+                               : "Install RealTime API from the Nexus library for exact gliding, swimming and deaths.");
+}
+
+void onKey(const char* id, bool release) {
+    if (release) return;
+    if (!strcmp(id, KB_TOGGLE)) showMain = !showMain;
+    if (!strcmp(id, KB_MINI)) showMini = !showMini;
+    saveSettings();
+}
+
+void onAddonLoaded(void* p) {
+    if (p && *(uint32_t*)p == RTAPI_SIG) rt = (RealTimeData*)api->DataLink_Get(DL_RTAPI);
+}
+void onAddonUnloaded(void* p) {
+    if (p && *(uint32_t*)p == RTAPI_SIG) rt = nullptr;
+}
+
+// ten times a second: RTAPI's character state for the tracker, "-" when there is none
+DWORD WINAPI writer(LPVOID) {
+    std::string path = dir + "\\rt.txt", tmp = dir + "\\rt.txt.tmp";
+    while (running) {
+        RealTimeData* r = rt;
+        char buf[96];
+        if (r && r->GameBuild != 0)
+            snprintf(buf, sizeof buf, "%u %u %u\n", r->CharacterState, r->GameState, r->MapID);
+        else
+            snprintf(buf, sizeof buf, "-\n");
+        if (FILE* f = fopen(tmp.c_str(), "wb")) {
+            fputs(buf, f);
+            fclose(f);
+            MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+
+void noTexture(const char*, Texture_t*) {}
+
+void load(AddonAPI_t* a) {
+    api = a;
+    ImGui::SetCurrentContext((ImGuiContext*)api->ImguiContext);
+    ImGui::SetAllocatorFunctions((void* (*)(size_t, void*))api->ImguiMalloc, (void (*)(void*, void*))api->ImguiFree);
+    dir = api->Paths_GetAddonDirectory("gw2-distance");
+    CreateDirectoryA(dir.c_str(), nullptr);
+    loadSettings();
+    nexus = (NexusLinkData_t*)api->DataLink_Get(DL_NEXUS_LINK);
+    rt = (RealTimeData*)api->DataLink_Get(DL_RTAPI);
+    api->Events_Subscribe(EV_ADDON_LOADED, onAddonLoaded);
+    api->Events_Subscribe(EV_ADDON_UNLOADED, onAddonUnloaded);
+    api->GUI_Register(RT_Render, render);
+    api->GUI_Register(RT_OptionsRender, options);
+    api->GUI_RegisterCloseOnEscape(WINDOW, &showMain);
+    api->InputBinds_RegisterWithString(KB_TOGGLE, onKey, "ALT+SHIFT+D");
+    api->InputBinds_RegisterWithString(KB_MINI, onKey, "ALT+SHIFT+M");
+    api->Textures_LoadFromFile("TEX_GW2DIST_ICON", (dir + "\\icon.png").c_str(), noTexture);
+    api->Textures_LoadFromFile("TEX_GW2DIST_ICON_HOVER", (dir + "\\icon_hover.png").c_str(), noTexture);
+    api->QuickAccess_Add("QA_GW2DIST", "TEX_GW2DIST_ICON", "TEX_GW2DIST_ICON_HOVER", KB_TOGGLE, "GW2 Distance");
+    running = true;
+    thread = CreateThread(nullptr, 0, writer, nullptr, 0, nullptr);
+    api->Log(LOGL_INFO, "gw2-distance", rt ? "loaded, RTAPI found" : "loaded, RTAPI not loaded (yet)");
+}
+
+void unload() {
+    running = false;
+    if (thread) {
+        WaitForSingleObject(thread, 2000);
+        CloseHandle(thread);
+        thread = nullptr;
+    }
+    api->QuickAccess_Remove("QA_GW2DIST");
+    api->InputBinds_Deregister(KB_TOGGLE);
+    api->InputBinds_Deregister(KB_MINI);
+    api->GUI_DeregisterCloseOnEscape(WINDOW);
+    api->GUI_Deregister(options);
+    api->GUI_Deregister(render);
+    api->Events_Unsubscribe(EV_ADDON_LOADED, onAddonLoaded);
+    api->Events_Unsubscribe(EV_ADDON_UNLOADED, onAddonUnloaded);
+    DeleteFileA((dir + "\\rt.txt").c_str());       // no stale states for the tracker
+    saveSettings();
+    rt = nullptr;
+    nexus = nullptr;
+    api = nullptr;
+}
+
+AddonDefinition_t def{};
+
+}  // namespace
+
+extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef() {
+    def.Signature = 0x5D1A7C42;          // random, not a library addon
+    def.APIVersion = NEXUS_API_VERSION;
+    def.Name = "GW2 Distance";
+    def.Version = {1, 0, 0, 0};
+    def.Author = "flo-coast";
+    def.Description = "Shows how far you move: mounts, gliding, swimming, waypoints, movement skills, falls, days. "
+                      "Needs the gw2-distance tracker running on your PC.";
+    def.Load = load;
+    def.Unload = unload;
+    def.Flags = AF_None;
+    def.Provider = UP_None;
+    def.UpdateLink = nullptr;
+    return &def;
+}

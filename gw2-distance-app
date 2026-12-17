@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# gw2-distance-app: the desktop window for gw2-distance. Same tabs as the in-game Nexus window (both come from
+# ui_export.py), plus a character filter and the heatmaps. Reads the stats file, refreshes while you play.
+# GW2D_SHOT=<file.png> renders the window to a picture and quits (tests).
+import json, os, sys, threading
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for p in (HERE, os.path.expanduser("~/.local/lib/gw2-distance")):
+    if os.path.exists(os.path.join(p, "ui_export.py")):
+        sys.path.insert(0, p)
+        break
+
+import gi                                                   # noqa: E402
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk                    # noqa: E402
+
+import gw2distance as g                                     # noqa: E402
+import ui_export                                            # noqa: E402
+
+ALL = "All characters"
+
+
+def label(text, css=(), xalign=0.0, wrap=False, markup=False):
+    lb = Gtk.Label(xalign=xalign, wrap=wrap, selectable=True)
+    lb.set_markup(text) if markup else lb.set_text(text)
+    for c in css:
+        lb.add_css_class(c)
+    return lb
+
+
+def block_widget(b):
+    t = b["t"]
+    if t == "head":
+        w = label(GLib.markup_escape_text(b["v"]), ("title-4",), markup=True)
+        w.set_margin_top(14)
+        return w
+    if t == "text":
+        return label(b["v"], ("dim-label",), wrap=True)
+    grid = Gtk.Grid(column_spacing=18, row_spacing=6)
+    if t == "kv":
+        for i, (k, v) in enumerate(b["r"]):
+            grid.attach(label(k, ("dim-label",)), 0, i, 1, 1)
+            grid.attach(label(v), 1, i, 1, 1)
+        return grid
+    if t == "bars":
+        for i, (lbl, frac, txt) in enumerate(b["r"]):
+            grid.attach(label(lbl), 0, i, 1, 1)
+            bar = Gtk.ProgressBar(fraction=max(0.0, min(1.0, float(frac))), hexpand=True, valign=Gtk.Align.CENTER)
+            grid.attach(bar, 1, i, 1, 1)
+            grid.attach(label(txt, ("numeric",), xalign=1.0), 2, i, 1, 1)
+        return grid
+    if t == "table":
+        frame = Gtk.Frame()
+        frame.add_css_class("view")
+        grid.set_margin_start(10)
+        grid.set_margin_end(10)
+        grid.set_margin_top(8)
+        grid.set_margin_bottom(8)
+        for c, h in enumerate(b["h"]):
+            grid.attach(label(f"<b>{GLib.markup_escape_text(h)}</b>", markup=True), c, 0, 1, 1)
+        for r, row in enumerate(b["r"], start=1):
+            for c, cell in enumerate(row):
+                grid.attach(label(cell, ("numeric",) if c else ()), c, r, 1, 1)
+        frame.set_child(grid)
+        return frame
+    return label(str(b))
+
+
+def page(blocks):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=24,
+                  margin_start=18, margin_end=18)
+    for b in blocks:
+        box.append(block_widget(b))
+    clamp = Adw.Clamp(maximum_size=980, child=box)
+    return Gtk.ScrolledWindow(child=clamp, vexpand=True, hexpand=True)
+
+
+class HeatPage(Gtk.Box):
+    """pick a map, render its heatmap on the GW2 map tiles, show it"""
+
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_start=18,
+                         margin_end=18, margin_bottom=12)
+        row = Gtk.Box(spacing=8)
+        self.maps = Gtk.DropDown()
+        row.append(self.maps)
+        self.kinds = {}
+        for k in g.COLORS:
+            cb = Gtk.CheckButton(label=k, active=True)
+            self.kinds[k] = cb
+            row.append(cb)
+        btn = Gtk.Button(label="Draw")
+        btn.add_css_class("suggested-action")
+        btn.connect("clicked", self.draw)
+        row.append(btn)
+        self.status = label("", ("dim-label",))
+        row.append(self.status)
+        self.append(row)
+        self.pic = Gtk.Picture(can_shrink=True, vexpand=True, hexpand=True,
+                               content_fit=Gtk.ContentFit.CONTAIN)
+        self.append(self.pic)
+        self.ids = []
+
+    def fill(self, st):
+        heat = g.Collector.load_heat()
+        names = st.get("map_names", {})
+        size = {m: sum(sum(c.values()) for c in kk.values()) for m, kk in heat.items()}
+        ids = sorted(size, key=size.get, reverse=True)
+        if ids == self.ids:
+            return
+        self.ids = ids
+        self.maps.set_model(Gtk.StringList.new([f"{names.get(m) or 'map ' + m}  ({g.fmt(size[m])})" for m in ids]))
+        if not ids:
+            self.status.set_text("No heat data yet.")
+
+    def draw(self, *_):
+        i = self.maps.get_selected()
+        if i == Gtk.INVALID_LIST_POSITION or i >= len(self.ids):
+            return
+        mid = self.ids[i]
+        kinds = [k for k, cb in self.kinds.items() if cb.get_active()]
+        self.status.set_text("drawing…")
+        st = g.load()
+        name = st.get("map_names", {}).get(mid) or f"map {mid}"
+
+        def work():
+            try:
+                out, _ = g.render_heat(mid, g.Collector.load_heat()[mid], kinds, name)
+                GLib.idle_add(self.done, out, None)
+            except Exception as e:
+                GLib.idle_add(self.done, None, e)
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(self, path, err):
+        if err:
+            self.status.set_text(f"failed: {err}")
+        else:
+            self.pic.set_filename(path)
+            self.status.set_text(path)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="GW2 Distance", default_width=1100, default_height=760)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        side = Gtk.StackSidebar(stack=self.stack, width_request=170)
+        self.who = Gtk.DropDown()
+        self.who.connect("notify::selected", lambda *_: self.reload(force=True))
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload")
+        refresh.connect("clicked", lambda *_: self.reload(force=True))
+        hb = Adw.HeaderBar()
+        hb.pack_start(self.who)
+        hb.pack_end(refresh)
+        body = Gtk.Box()
+        body.append(side)
+        body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        body.append(self.stack)
+        tv = Adw.ToolbarView(content=body)
+        tv.add_top_bar(hb)
+        self.set_content(tv)
+        self.heat = HeatPage()
+        self.chars, self.mtime, self.pages = None, None, {}
+        self.reload(force=True)
+        GLib.timeout_add_seconds(5, self.tick)
+
+    def tick(self):
+        self.reload()
+        return True
+
+    def reload(self, force=False):
+        try:
+            m = os.path.getmtime(g.DATA)
+        except OSError:
+            m = None
+        if not force and m == self.mtime:
+            return
+        self.mtime = m
+        st = g.load()
+        chars = [ALL] + sorted(st["chars"], key=lambda n: -g.total(st["chars"][n]))
+        if chars != self.chars:
+            self.chars = chars
+            sel = self.who.get_selected()
+            self.who.set_model(Gtk.StringList.new(chars))
+            self.who.set_selected(sel if sel != Gtk.INVALID_LIST_POSITION and sel < len(chars) else 0)
+        i = self.who.get_selected()
+        who = chars[i] if i != Gtk.INVALID_LIST_POSITION and i < len(chars) else ALL
+        view = st if who == ALL else ui_export.only_char(st, who)
+        try:
+            live = json.load(open(g.LIVE))
+        except (OSError, ValueError):
+            live = None
+        tabs = ui_export.build(view, live)
+        shown = self.stack.get_visible_child_name()
+        for name, w in list(self.pages.items()):
+            self.stack.remove(w)
+        if self.heat.get_parent() is not None:
+            self.stack.remove(self.heat)
+        self.pages = {}
+        for tab in tabs:
+            w = page(tab["blocks"])
+            self.stack.add_titled(w, tab["name"], tab["name"])
+            self.pages[tab["name"]] = w
+        self.stack.add_titled(self.heat, "Heatmaps", "Heatmaps")
+        self.heat.fill(st)
+        if shown:
+            self.stack.set_visible_child_name(shown)
+
+
+def shot(win, path, pagename):
+    win.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+    if pagename:
+        win.stack.set_visible_child_name(pagename)
+
+    def go():
+        w, h = win.get_width(), win.get_height()
+        if w <= 1:
+            return True
+        paint = Gtk.WidgetPaintable.new(win)
+        snap = Gtk.Snapshot()
+        paint.snapshot(snap, w, h)
+        node = snap.to_node()
+        if node is None:
+            return True                     # not drawn yet, try again
+        tex = win.get_native().get_renderer().render_texture(node, None)
+        tex.save_to_png(path)
+        win.get_application().quit()
+        return False
+    GLib.timeout_add(1500, go)
+
+
+def main():
+    app = Adw.Application(application_id="io.github.flo_coast.Gw2Distance")
+
+    def activate(a):
+        win = a.get_active_window() or Window(a)
+        win.present()
+        if os.environ.get("GW2D_SHOT"):
+            shot(win, os.environ["GW2D_SHOT"], os.environ.get("GW2D_PAGE"))
+    app.connect("activate", activate)
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

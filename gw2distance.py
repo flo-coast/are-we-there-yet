@@ -120,6 +120,9 @@ def classify(win, i, water):
     s = win[i][1]
     if s["mount"] != "foot":
         return s["mount"]
+    rt = s.get("rt")
+    if rt is not None:                      # exact states from Raidcore's RTAPI via the Nexus addon
+        return "swim" if rt & 24 else "glide" if rt & 32 else "foot"
     x, y, z = s["pos"]
     lvl = surface(water, s["map_id"], x, z)
     if lvl is not None and y < lvl - DETECT["swim_below"]:
@@ -163,6 +166,32 @@ def heat_kind(state):
 
 
 # ---------------------------------------------------------------- MumbleLink
+
+def game_dir():
+    """the GW2 folder (for the Nexus addon's files): config game_dir, else the Steam libraries"""
+    try:
+        gd = tomllib.load(open(CONFIGS[0], "rb")).get("game_dir")
+        if gd:
+            return os.path.expanduser(gd)
+    except (OSError, ValueError):
+        pass
+    libs = [f"{HOME}/.local/share/Steam", f"{HOME}/.steam/steam"]
+    try:
+        import re
+        libs += re.findall(r'"path"\s+"([^"]+)"', open(f"{HOME}/.local/share/Steam/steamapps/libraryfolders.vdf").read())
+    except OSError:
+        pass
+    for lib in libs:
+        d = f"{lib}/steamapps/common/Guild Wars 2"
+        if os.path.exists(f"{d}/Gw2-64.exe"):
+            return d
+    return None
+
+
+def addon_dir():
+    g = game_dir()
+    return f"{g}/addons/gw2-distance" if g and os.path.isdir(f"{g}/addons") else None
+
 
 def gw2_pid():
     for p in os.listdir("/proc"):
@@ -330,6 +359,10 @@ class Collector:
         self.hop = None
         self.movebuf = collections.deque()
         self.burst = None
+        self.adir = addon_dir()
+        self.rt_mtime, self.rt_flags, self.rt_prev = None, None, None
+        self.ui_at = 0.0
+        self.ui_thread = None
         self.fall_watch = None              # after a landing: {pos, rec, t}; a respawn while still = death
 
     @staticmethod
@@ -561,6 +594,21 @@ class Collector:
             seen_maps.append(str(s["map_id"]))
         self.detect_hop(s, t, fresh, c, day)
         self.detect_moves(s, t, fresh, c, day)
+        rt = s.get("rt")
+        if rt is not None:
+            p = self.rt_prev
+            if p is not None and not fresh:
+                if rt & 2 and not p & 2:
+                    c["downs"] = c.get("downs", 0) + 1
+                    day["downs"] = day.get("downs", 0) + 1
+                if not rt & 3 and p & 3:        # alive or downed -> dead
+                    c["deaths"] = c.get("deaths", 0) + 1
+                    day["deaths"] = day.get("deaths", 0) + 1
+                    w = self.fall_watch
+                    if w and t - w["t"] < 5:
+                        w["rec"]["died"] = True
+                        self.fall_watch = None
+            self.rt_prev = rt
         m = s["mount"]
         prev = self.ride[0] if self.ride else "foot"
         if m != prev:
@@ -671,6 +719,43 @@ class Collector:
         if before <= 0.8 and now_v > 2.5 and (lvl is None or y > lvl - 0.5):
             self.hop = {"t": t, "y0": mid[-1][1][1], "apex": y, "mount": s["mount"]}
 
+    def read_rt(self):
+        """character state flags the Nexus addon writes from RTAPI, or None (no addon, no RTAPI, stale)"""
+        if not self.adir:
+            return None
+        p = f"{self.adir}/rt.txt"
+        try:
+            m = os.path.getmtime(p)
+        except OSError:
+            return None
+        if time.time() - m > 0.6:
+            return None
+        if m != self.rt_mtime:
+            self.rt_mtime = m
+            try:
+                parts = open(p).read().split()
+                self.rt_flags = int(parts[0]) if parts and parts[0] != "-" else None
+            except (OSError, ValueError):
+                self.rt_flags = None
+        return self.rt_flags
+
+    def write_ui(self, live):
+        """all statistics for the in-game window and the desktop app"""
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)    # python -I leaves the script's folder out
+            import ui_export
+            with self.lock:
+                st = json.loads(json.dumps(self.st))
+            tabs = ui_export.build(st, live)
+            ui_export.write(os.path.join(os.path.dirname(DATA), "ui.json"),
+                            json.dumps({"t": time.time(), "live": live, "tabs": tabs}))
+            if self.adir:
+                ui_export.write(f"{self.adir}/ui.txt", ui_export.to_txt(tabs))
+        except Exception as e:
+            print("ui:", type(e).__name__, e, flush=True)
+
     def note_jump(self, s, t):
         """log map changes and in-map jumps; `waypoints` decides later which of them were waypoints"""
         old, self.seen = self.seen, (s["char"], s["map_id"], s["map_type"], s["pos"], t)
@@ -710,6 +795,15 @@ class Collector:
             with open(LIVE + ".part", "w") as f:
                 json.dump(out, f)
             os.replace(LIVE + ".part", LIVE)
+            if self.adir:
+                os.makedirs(self.adir, exist_ok=True)
+                line = "\t".join(str(x) for x in (
+                    out.get("char", ""), out.get("mount", ""), int(out.get("combat", False)),
+                    f"{out.get('speed', 0):.1f}", fmt(out.get("session_m", 0)), fmt(out.get("today_m", 0)))) \
+                    if s else "-"
+                with open(f"{self.adir}/live.txt.part", "w", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                os.replace(f"{self.adir}/live.txt.part", f"{self.adir}/live.txt")
         except OSError:
             pass
 
@@ -738,6 +832,7 @@ class Collector:
                 stop.wait(5 if self.link.mem is None else 0.5)
                 continue
             self.check_water(t)
+            s["rt"] = self.read_rt()
             with self.lock:
                 self.note_jump(s, t)
             with self.lock:
@@ -745,6 +840,14 @@ class Collector:
             if t - last_live > 1:
                 self.write_live(s, sum(speeds) / len(speeds))
                 last_live = t
+            if t - self.ui_at > 3 and not (self.ui_thread and self.ui_thread.is_alive()):
+                self.ui_at = t
+                try:
+                    live = json.load(open(LIVE))
+                except (OSError, ValueError):
+                    live = None
+                self.ui_thread = threading.Thread(target=self.write_ui, args=(live,), daemon=True)
+                self.ui_thread.start()
             if t - self.dirty_at > 30:
                 with self.lock:
                     save(self.st)
@@ -1300,9 +1403,9 @@ def classify_jump(j, home):
     if fm == tm and j["gap"] < 1.0 and math.dist(j["from"][1:], j["to"][1:]) < 45:
         out["kind"] = "skill teleport"                       # blink, portal, shadowstep: no loading screen
         out["dest"] = "same map"
-    elif tm in home:
+    elif tm in home and fm != tm:
         out["kind"] = "home instance"
-    elif fm in home:
+    elif fm in home and fm != tm:
         out["kind"] = "back from home"
     elif near and near[0] <= WP_RADIUS:
         out["kind"], out["dest"] = "waypoint", near[1]
