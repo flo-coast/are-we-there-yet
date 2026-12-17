@@ -88,7 +88,7 @@ void parseUi(const std::string& text) {
         a = b == std::string::npos ? text.size() : b + 1;
         if (line.empty()) continue;
         std::vector<std::string> f = split(line);
-        const std::string& k = f[0];
+        const std::string k = f[0];             // a copy: f loses its first field below
         if (k == "TAB") {
             out.push_back({f.size() > 1 ? f[1] : "?", {}});
             open = nullptr;
