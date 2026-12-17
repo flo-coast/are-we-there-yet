@@ -357,6 +357,7 @@ class Collector:
         self.sess_rec = None                # current entry of st["sessions"]
         self.ride = None                    # (mount, since)
         self.dismount_t = -99.0
+        self.last_dismount = -99.0
         self.hopbuf = collections.deque()
         self.hop = None
         self.movebuf = collections.deque()
@@ -527,7 +528,7 @@ class Collector:
         if span >= 0.8:
             v = sum(x for _, x in list(self.window)[1:]) / span    # first entry is before the span
             m = s["mount"]
-            clean = m not in ("foot", "swim") or not (self.fall or self.skill_near(t - 1.0, t))
+            clean = m not in ("foot", "swim") or not (self.fall or self.skill_near(t - 1.0, t) or t - self.last_dismount < 3)
             if clean and v > c["top"].get(m, 0.0):
                 c["top"][m] = round(v, 2)
                 c.setdefault("top_at", {})[m] = {"when": now_iso(), "map": str(s["map_id"])}
@@ -639,6 +640,7 @@ class Collector:
                 day["ups"] += 1
             else:
                 self.dismount_t = t
+                self.last_dismount = t
             self.ride = (m, t) if m != "foot" else None
 
     def add_move(self, c, day, kind, m, combat, secs=0.0):
@@ -1480,7 +1482,7 @@ def classify_jump(j, home):
             edge_dist(fi, j["from"][1], j["from"][3]) < EDGE and edge_dist(ti, j["to"][1], j["to"][3]) < EDGE)):
         out["kind"] = "map portal"
         out["dest"] = f"{fi.get('name', fm)} → {ti.get('name', tm)}"
-    elif ti.get("type") == "Instance":
+    elif ti.get("type") == "Instance" and fm != tm:
         out["kind"] = "instance"                              # story, guild hall, fractal, raid...
     elif fm != tm:
         out["kind"] = "pass, portal or tome"                  # Lily of the Elon, Mistlock, portal scrolls...

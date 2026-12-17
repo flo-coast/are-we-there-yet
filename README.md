@@ -1,6 +1,6 @@
 # Are We There Yet?
 
-A distance tracker for Guild Wars 2 on Linux. It counts how far your characters move, on foot, on every mount, gliding and swimming, and keeps a whole pile of statistics around that. There's an in-game window for Nexus and a desktop app, both showing the same numbers.
+A distance tracker for Guild Wars 2. It counts how far your characters move, on foot, on every mount, gliding and swimming, and keeps a whole pile of statistics around that. It's a Nexus addon that works on its own, on Windows and on Linux. On Linux there's also a tracker service with a desktop app and heatmaps.
 
 > **Beta.** It works on my machine and has been tested in game, but the detection of some things is still being tuned. Expect numbers to shift a bit between versions.
 
@@ -22,9 +22,9 @@ A distance tracker for Guild Wars 2 on Linux. It counts how far your characters 
 
 ## How it works
 
-A small tracker runs as a user service and reads MumbleLink, the interface GW2 offers to overlays. It never touches the game itself. Gliding and swimming are read from how you move. If you have the [RealTime API](https://github.com/gwdevcommunity/GW2-RealTime-API-Releases) addon in Nexus, the in-game window passes the exact states on instead, and downs and deaths get counted as well.
+The [Nexus](https://raidcore.gg/nexus) addon reads MumbleLink, the interface GW2 offers to addons and overlays, and counts everything right inside the game. Gliding and swimming are read from how you move. If you have the [RealTime API](https://github.com/gwdevcommunity/GW2-RealTime-API-Releases) addon in Nexus too, they come straight from the game, and downs and deaths get counted as well.
 
-The in-game window is a [Nexus](https://raidcore.gg/nexus) addon. It only shows what the tracker writes and doesn't track anything on its own.
+On Linux you can also run the tracker as a user service. It reads the same MumbleLink from outside the game and feeds the desktop app, the heatmaps and the lifetime estimate. While it runs, the addon shows its numbers and doesn't count anything twice.
 
 ## How it's measured
 
@@ -34,7 +34,7 @@ The in-game window is a [Nexus](https://raidcore.gg/nexus) addon. It only shows 
 
 **Gliding and swimming.** With RealTime API in Nexus these come straight from the game. Without it, gliding is sinking at an even 2.6 to 3.1 m/s for two seconds, the fixed rate of the glider, and swimming is being more than 0.9 m below sea level or below a lake you marked.
 
-**Speeds.** Averages count only the time you actually move. Top speed is the fastest full second. On foot and swimming it leaves out movement skills and falls, so it shows how fast you really run and swim.
+**Speeds.** Averages count only the time you actually move. Top speed is the fastest full second. On foot and swimming it leaves out movement skills, falls and the first seconds after getting off a mount, so it shows how fast you really run and swim.
 
 **Speed boosts.** Steady stretches on level ground are compared to the base run speed of 7.47 m/s (294 units/s). About +25% counts as a signet or trait, +33% as swiftness, +100% as superspeed, slower as slowed. Swimming is shown in 10% steps above the base.
 
@@ -56,6 +56,12 @@ The same text is in the How it works tab in game and in the app.
 
 ## Install
 
+### Just the addon, Windows or Linux
+
+Get `awty.dll` from the [latest release](https://github.com/flo-coast/are-we-there-yet/releases), put it in the `addons` folder of your GW2 install, open Nexus with Ctrl+O and load Are We There Yet? under Addons. Alt+Shift+D opens the big window. The small live display can be dragged anywhere, a click opens the big window. Nexus keeps the addon up to date from the releases here.
+
+### On Linux with the tracker and the desktop app
+
 ```
 git clone https://github.com/flo-coast/are-we-there-yet
 cd are-we-there-yet
@@ -63,8 +69,6 @@ cd are-we-there-yet
 ```
 
 The installer sets up the tracker and then asks whether you want the in-game window, the desktop app or both. The in-game window needs Nexus in your GW2 folder. The DLL gets built if you have MinGW (`mingw-w64-gcc` on Arch), otherwise it comes from the latest release.
-
-In game, open Nexus with Ctrl+O, load Are We There Yet? under Addons, and press Alt+Shift+D for the big window. The small live display can be dragged anywhere, a click opens the big window.
 
 The waypoint costs and the lifetime estimate use a GW2 API key with the `characters` permission. Put it in `~/.config/awty/config.toml` as `api_key = "..."`.
 
@@ -84,8 +88,8 @@ awty probe      live view of the glide and swim detection
 
 ## Good to know
 
-- Linux with Proton only for now, since the tracker reads the game's MumbleLink straight from the Wine process
-- Nothing is uploaded anywhere. All data stays in `~/.local/share/awty`
+- The addon on its own has no heatmaps and no lifetime estimate yet, those come with the Linux tracker
+- Nothing is uploaded anywhere. The addon keeps its data in `addons/awty/stats.json`, the Linux tracker in `~/.local/share/awty`
 - If a lake sits above sea level, stand at its waterline and run `awty water here 300`, so swimming there gets counted
 - Gliding and swimming without RealTime API are guesses from movement. They hold up well in testing but a perfectly steady slope can still fool it now and then
 - Waypoint costs follow the formula the community worked out on the GW2 wiki, without guild discounts

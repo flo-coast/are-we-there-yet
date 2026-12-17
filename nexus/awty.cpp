@@ -5,6 +5,14 @@
 // (alive, downed, swimming, underwater, gliding), so the tracker knows them exactly instead of guessing.
 // Nothing is sent anywhere and nothing in the game is changed or automated.
 #include <windows.h>
+#include <winhttp.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <deque>
+#include <map>
+#include <set>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -13,6 +21,7 @@
 #include "imgui/imgui.h"
 #include "Nexus.h"
 #include "RTAPI.h"
+#include "third_party/json.hpp"
 
 namespace {
 
@@ -43,6 +52,21 @@ struct Tab {
     std::vector<Block> blocks;
 };
 std::vector<Tab> tabs;
+CRITICAL_SECTION uiLock;                        // tabs: written by the worker in standalone mode
+volatile bool companion = true;                 // the Linux tracker writes ui.txt: show that, track nothing
+std::string who;                                // character filter, "" = all
+std::vector<std::string> charNames;
+HANDLE netThread = nullptr;
+}  // namespace
+
+#include "tracker.inc"
+#include "report.inc"
+#include "how.inc"
+#include "icons.inc"
+
+namespace {
+trk::Tracker tracker;
+uint8_t* mumble = nullptr;
 std::vector<std::string> live;                 // char, state, combat, speed, session, today
 FILETIME uiStamp{}, liveStamp{};
 DWORD lastLive = 0, lastUi = 0;
@@ -118,11 +142,31 @@ void parseUi(const std::string& text) {
     tabs.swap(out);
 }
 
+void standaloneLive() {
+    EnterCriticalSection(&tracker.lock);
+    if (tracker.have && !tracker.prev.ch.empty()) {
+        char sp[16];
+        snprintf(sp, sizeof sp, "%.1f", tracker.liveSpeed);
+        double today = tracker.st["days"].value(trk::stamp(true), 0.0);
+        live = {tracker.prev.ch, tracker.state, tracker.prev.combat ? "1" : "0", sp, rpt::fm(tracker.sessM), rpt::fm(today)};
+    } else live.clear();
+    LeaveCriticalSection(&tracker.lock);
+}
+
 void refresh() {
     DWORD now = GetTickCount();
+    if (!companion) {
+        if (now - lastLive >= (DWORD)(refreshSec * 1000)) { lastLive = now; standaloneLive(); }
+        return;
+    }
     if (now - lastUi >= 2000) {
         lastUi = now;
-        if (changed(dir + "\\ui.txt", uiStamp)) parseUi(slurp(dir + "\\ui.txt"));
+        if (changed(dir + "\\ui.txt", uiStamp)) {
+            std::string t = slurp(dir + "\\ui.txt");
+            EnterCriticalSection(&uiLock);
+            parseUi(t);
+            LeaveCriticalSection(&uiLock);
+        }
     }
     if (now - lastLive < (DWORD)(refreshSec * 1000)) return;
     lastLive = now;
@@ -238,10 +282,20 @@ void render() {
             refreshSec = REFRESH[sel];
             saveSettings();
         }
+        if (!companion && !charNames.empty()) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(200);
+            if (ImGui::BeginCombo("##who", who.empty() ? "All characters" : who.c_str())) {
+                if (ImGui::Selectable("All characters", who.empty())) who.clear();
+                for (auto& n : charNames)
+                    if (ImGui::Selectable(n.c_str(), n == who)) who = n;
+                ImGui::EndCombo();
+            }
+        }
         bool bar = false;
+        EnterCriticalSection(&uiLock);
         if (tabs.empty()) {
-            ImGui::TextWrapped("No data yet. The awty tracker on your PC writes it while you play. "
-                               "Is it running? (systemctl --user status awty)");
+            ImGui::TextWrapped("No data yet, move around a little.");
         } else if ((bar = ImGui::BeginTabBar("tabs"))) {
             for (size_t t = 0; t < tabs.size(); ++t) {
                 if (ImGui::BeginTabItem(tabs[t].name.c_str())) {
@@ -270,6 +324,7 @@ void render() {
                      ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
             api->Log(LOGL_INFO, "awty", msg);
         }
+        LeaveCriticalSection(&uiLock);
     }
     ImGui::End();
 }
@@ -322,9 +377,103 @@ void onAddonUnloaded(void* p) {
 }
 
 // ten times a second: RTAPI's character state for the tracker, "-" when there is none
+// one sample from Nexus' MumbleLink (and RTAPI's state flags)
+uint32_t mlTick = 0;
+double mlTickAt = 0, identAt = -9;
+std::string identName;
+int identProf = 0;
+trk::S readMumble() {
+    trk::S s;
+    s.t = trk::now();
+    if (!mumble) return s;
+    uint32_t tick = *(uint32_t*)(mumble + 4);
+    if (tick != mlTick) { mlTick = tick; mlTickAt = s.t; }
+    if (s.t - mlTickAt > 1.5) return s;                      // loading screen, character select
+    if (s.t - identAt > 1.0) {                               // identity JSON, once a second
+        identAt = s.t;
+        std::string id = trk::utf8((const wchar_t*)(mumble + 592), 256);
+        try {
+            auto j = trk::json::parse(id);
+            identName = j.value("name", "");
+            identProf = j.value("profession", 0);
+        } catch (...) {}
+    }
+    const uint8_t* ctx = mumble + 1108;
+    memcpy(s.p, mumble + 8, sizeof s.p);
+    s.map = *(const uint32_t*)(ctx + 28);
+    s.mapType = *(const uint32_t*)(ctx + 32);
+    uint32_t ui = *(const uint32_t*)(ctx + 48);
+    uint8_t m = ctx[84];
+    s.mount = m <= 10 ? trk::MOUNTS[m] : "mount " + std::to_string(m);
+    s.combat = (ui & 0x40) != 0;
+    s.ch = identName;
+    s.prof = identProf;
+    RealTimeData* r = rt;
+    if (r && r->GameBuild != 0) {
+        s.rt = (int)r->CharacterState;
+        tracker.level = r->CharacterLevel ? (int)r->CharacterLevel : 80;
+    }
+    return s;
+}
+
+void buildTabs() {
+    EnterCriticalSection(&tracker.lock);
+    std::vector<std::string> names;
+    for (auto& [n, c] : tracker.st["chars"].items()) names.push_back(n);
+    std::string ch = tracker.have ? tracker.prev.ch : "";
+    auto nt = rpt::build(tracker.st, who, ch, tracker.state, tracker.liveSpeed, tracker.sessM, tracker.prev.map);
+    LeaveCriticalSection(&tracker.lock);
+    Tab how{"How it works", {}};
+    how.blocks.push_back({'T', {{HOW_INTRO}}});
+    for (auto& [h, t] : HOW) { how.blocks.push_back({'H', {{h}}}); how.blocks.push_back({'T', {{t}}}); }
+    nt.push_back(how);
+    EnterCriticalSection(&uiLock);
+    tabs.swap(nt);
+    charNames = names;
+    LeaveCriticalSection(&uiLock);
+}
+
+DWORD WINAPI net(LPVOID) {                              // GW2 API lookups never block the sampling
+    while (running) {
+        if (!companion) tracker.background();
+        for (int i = 0; i < 150 && running; ++i) Sleep(100);
+    }
+    return 0;
+}
+
 DWORD WINAPI writer(LPVOID) {
     std::string path = dir + "\\rt.txt", tmp = dir + "\\rt.txt.tmp";
+    double lastCheck = -9, lastBuild = -9, lastSave = trk::now();
     while (running) {
+        double t = trk::now();
+        if (t - lastCheck > 1.0) {                       // the Linux tracker wrote ui.txt in the last 15 s?
+            lastCheck = t;
+            WIN32_FILE_ATTRIBUTE_DATA d;
+            bool fresh = false;
+            if (GetFileAttributesExA((dir + "\\ui.txt").c_str(), GetFileExInfoStandard, &d)) {
+                FILETIME nowft;
+                GetSystemTimeAsFileTime(&nowft);
+                ULARGE_INTEGER a{}, b{};
+                a.LowPart = d.ftLastWriteTime.dwLowDateTime; a.HighPart = d.ftLastWriteTime.dwHighDateTime;
+                b.LowPart = nowft.dwLowDateTime; b.HighPart = nowft.dwHighDateTime;
+                fresh = b.QuadPart > a.QuadPart && (b.QuadPart - a.QuadPart) / 10000000ULL < 15;
+            }
+            if (fresh != companion) {
+                companion = fresh;
+                uiStamp = FILETIME{};
+                lastBuild = -9;
+            }
+        }
+        if (!companion) {
+            tracker.sample(readMumble());
+            if (t - lastBuild > 2.0) { lastBuild = t; buildTabs(); }
+            if (t - lastSave > 30.0) {
+                lastSave = t;
+                EnterCriticalSection(&tracker.lock);
+                tracker.save();
+                LeaveCriticalSection(&tracker.lock);
+            }
+        }
         RealTimeData* r = rt;
         char buf[96];
         if (r && r->GameBuild != 0)
@@ -349,6 +498,11 @@ void load(AddonAPI_t* a) {
     ImGui::SetAllocatorFunctions((void* (*)(size_t, void*))api->ImguiMalloc, (void (*)(void*, void*))api->ImguiFree);
     dir = api->Paths_GetAddonDirectory("awty");
     CreateDirectoryA(dir.c_str(), nullptr);
+    CreateDirectoryA((dir + "\\cache").c_str(), nullptr);
+    InitializeCriticalSection(&uiLock);
+    trk::cacheDir = dir + "\\cache";
+    tracker.init(dir + "\\stats.json");
+    mumble = (uint8_t*)api->DataLink_Get(DL_MUMBLE_LINK);
     loadSettings();
     nexus = (NexusLinkData_t*)api->DataLink_Get(DL_NEXUS_LINK);
     rt = (RealTimeData*)api->DataLink_Get(DL_RTAPI);
@@ -359,11 +513,12 @@ void load(AddonAPI_t* a) {
     api->GUI_RegisterCloseOnEscape(WINDOW, &showMain);
     api->InputBinds_RegisterWithString(KB_TOGGLE, onKey, "ALT+SHIFT+D");
     api->InputBinds_RegisterWithString(KB_MINI, onKey, "ALT+SHIFT+M");
-    api->Textures_LoadFromFile("TEX_AWTY_ICON", (dir + "\\icon.png").c_str(), noTexture);
-    api->Textures_LoadFromFile("TEX_AWTY_ICON_HOVER", (dir + "\\icon_hover.png").c_str(), noTexture);
+    api->Textures_LoadFromMemory("TEX_AWTY_ICON", (void*)ICON_PNG, sizeof ICON_PNG, noTexture);
+    api->Textures_LoadFromMemory("TEX_AWTY_ICON_HOVER", (void*)ICON_HOVER_PNG, sizeof ICON_HOVER_PNG, noTexture);
     api->QuickAccess_Add("QA_AWTY", "TEX_AWTY_ICON", "TEX_AWTY_ICON_HOVER", KB_TOGGLE, "Are We There Yet?");
     running = true;
     thread = CreateThread(nullptr, 0, writer, nullptr, 0, nullptr);
+    netThread = CreateThread(nullptr, 0, net, nullptr, 0, nullptr);
     api->Log(LOGL_INFO, "awty", rt ? "loaded, RTAPI found" : "loaded, RTAPI not loaded (yet)");
 }
 
@@ -373,6 +528,16 @@ void unload() {
         WaitForSingleObject(thread, 2000);
         CloseHandle(thread);
         thread = nullptr;
+    }
+    if (netThread) {
+        WaitForSingleObject(netThread, 20000);
+        CloseHandle(netThread);
+        netThread = nullptr;
+    }
+    if (!companion) {
+        EnterCriticalSection(&tracker.lock);
+        tracker.save();
+        LeaveCriticalSection(&tracker.lock);
     }
     api->QuickAccess_Remove("QA_AWTY");
     api->InputBinds_Deregister(KB_TOGGLE);
@@ -397,14 +562,14 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef() {
     def.Signature = 0x5D1A7C42;          // random, not a library addon
     def.APIVersion = NEXUS_API_VERSION;
     def.Name = "Are We There Yet?";
-    def.Version = {0, 9, 0, 0};
+    def.Version = {0, 10, 0, 0};
     def.Author = "flo-coast";
-    def.Description = "Shows how far you move: mounts, gliding, swimming, waypoints, movement skills, falls, days. "
-                      "Needs the awty tracker running on your PC.";
+    def.Description = "How far you move: mounts, gliding, swimming, waypoints, movement skills, falls, days. "
+                      "RealTime API makes gliding, swimming and deaths exact.";
     def.Load = load;
     def.Unload = unload;
     def.Flags = AF_None;
-    def.Provider = UP_None;
-    def.UpdateLink = nullptr;
+    def.Provider = UP_GitHub;
+    def.UpdateLink = "https://github.com/flo-coast/are-we-there-yet";
     return &def;
 }
