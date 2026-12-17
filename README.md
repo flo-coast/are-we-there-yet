@@ -28,7 +28,7 @@ The in-game window is a [Nexus](https://raidcore.gg/nexus) addon. It only shows 
 
 ## How it's measured
 
-**Distance.** Your position comes from MumbleLink ten times a second and the path between the points is added up, height included. Jumps faster than 130 m/s are teleports and don't count, neither does anything during a loading screen.
+**Distance.** Your position comes from MumbleLink ten times a second and the path between the points is added up. On foot and on ground mounts only the distance across the ground counts, so jumping on the spot or falling adds nothing. Flying, gliding and swimming count height too. Jumps faster than 130 m/s are teleports and don't count, neither does anything during a loading screen.
 
 **Mounts.** MumbleLink says which mount you're on. A mount-up is a change from none to a mount, a swap one mount to another, a mid-air dismount a fall or glide that starts within 2.5 s after getting off.
 
@@ -44,7 +44,7 @@ The in-game window is a [Nexus](https://raidcore.gg/nexus) addon. It only shows 
 
 **Movement skills.** GW2 doesn't say which skill you used. A blink is an instant jump of 4 to 45 m without a loading screen. A dodge, leap or dash is 0.15 to 1.5 s clearly faster than your speed of the two seconds before. Under 9.5 m counts as dodge-sized.
 
-**Jumps.** A rise of 0.6 to 3.5 m on foot, up to 40 m on a mount, that comes back down.
+**Jumps.** A rise of 0.6 to 3.5 m on foot, up to 40 m on a mount, that comes back down. Air time runs from take-off to landing.
 
 **Falls and deaths.** A fall starts when you drop faster than 6 m/s on foot and is measured from where the drop began to where you land. With RealTime API, downs and deaths are exact. Without it, a death after a fall means you landed, never moved again and respawned on the same map.
 

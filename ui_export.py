@@ -36,7 +36,7 @@ def everything(st):
     a = {"mounts": collections.Counter(), "modes": collections.Counter(), "present": collections.Counter(),
          "moving": collections.Counter(), "ups": collections.Counter(), "hops": collections.Counter(),
          "moves": {}, "rides": {}, "maps": collections.Counter(), "swaps": 0, "air": 0, "combat_s": 0.0,
-         "deaths": 0, "downs": 0}
+         "deaths": 0, "downs": 0, "airtime": collections.Counter(), "jump_max": {}}
     for c in st["chars"].values():
         a["mounts"].update(g.per_mount(c))
         a["modes"].update(c["modes"])
@@ -46,6 +46,9 @@ def everything(st):
             a["moving"][k.split("|")[0]] += b[1]
         a["ups"].update(c.get("ups", {}))
         a["hops"].update(c.get("hops", {}))
+        a["airtime"].update(c.get("airtime", {}))
+        for m, v in c.get("jump_max", {}).items():
+            a["jump_max"][m] = max(a["jump_max"].get(m, 0), v)
         a["swaps"] += c.get("swaps", 0)
         a["air"] += c.get("air_dismounts", 0)
         a["combat_s"] += c.get("combat_s", 0.0)
@@ -141,7 +144,14 @@ def tab_mounts(st, a):
     b.append(kv([("mount-ups", n), ("favourite ride", f"{fav[0][0]} ({fav[0][1]}×)" if fav else "-"),
                  ("mount swaps in the saddle", a["swaps"]), ("jumped off in mid-air", a["air"]),
                  ("mount-ups per day played", f"{n / len(days):.1f}" if days else "-"),
-                 ("jumps in total", sum(a["hops"].values()))]))
+                 ("jumps in total", sum(a["hops"].values())),
+                 ("time in the air jumping", g.hours(sum(a["airtime"].values()))),
+                 ("time falling", g.hours(sum(f.get("secs", 0) for f in st.get("falls", []))))]))
+    if a["jump_max"]:
+        b.append(head("Highest jumps"))
+        b.append(table(["", "highest", "jumps", "air time"],
+                       [[m, g.fmt(v), a["hops"].get(m, 0), g.hours(a["airtime"].get(m, 0))]
+                        for m, v in sorted(a["jump_max"].items(), key=lambda kv_: -kv_[1])]))
     return b
 
 
@@ -268,6 +278,7 @@ def tab_falls(st, a):
     hurt = [f for f in ground if not f["no_damage"]]
     big = max(falls, key=lambda f: f["m"])
     b.append(kv([("falls", f"{len(falls)}, {g.fmt(sum(f['m'] for f in falls))} in total"),
+                 ("time falling", g.hours(sum(f.get("secs", 0) for f in falls))),
                  ("landed on ground / water / caught", f"{len(ground)} / {sum(f['end'] == 'water' for f in falls)} / "
                                                        f"{sum(f['end'] == 'caught' for f in falls)}"),
                  ("deaths after a fall", sum(1 for f in falls if f.get("died"))),
@@ -344,6 +355,9 @@ def tab_records(st, a):
         rows.append(("biggest fall", f"{g.fmt(f['m'])}  {f['char']}"))
     for k, r in rec.get("moves", {}).items():
         rows.append((f"longest {k}", f"{g.fmt(r['m'])}  {r['char']}"))
+    jm = max(((v, m, n) for n, c in st["chars"].items() for m, v in c.get("jump_max", {}).items()), default=None)
+    if jm:
+        rows.append(("highest jump", f"{g.fmt(jm[0])}  {jm[2]} on {jm[1]}"))
     wps = [j for j in a["jumps"] if j["kind"] == "waypoint"]
     if wps:
         far = max(wps, key=lambda w: w["metres"] or 0)
@@ -376,7 +390,7 @@ def only_char(st, name):
     return out
 
 
-HOW = [('Distance', "Your position comes from MumbleLink ten times a second and the path between the points is added up, height included. Jumps faster than 130 m/s are teleports and don't count, neither does anything during a loading screen."), ('Mounts', "MumbleLink says which mount you're on. A mount-up is a change from none to a mount, a swap one mount to another, a mid-air dismount a fall or glide that starts within 2.5 s after getting off."), ('Gliding and swimming', 'With RealTime API in Nexus these come straight from the game. Without it, gliding is sinking at an even 2.6 to 3.1 m/s for two seconds, the fixed rate of the glider, and swimming is being more than 0.9 m below sea level or below a lake you marked.'), ('Speeds', 'Averages count only the time you actually move. Top speed is the fastest full second. On foot and swimming it leaves out movement skills and falls, so it shows how fast you really run and swim.'), ('Speed boosts', 'Steady stretches on level ground are compared to the base run speed of 7.47 m/s (294 units/s). About +25% counts as a signet or trait, +33% as swiftness, +100% as superspeed, slower as slowed. Swimming is shown in 10% steps above the base.'), ('Waypoints', 'A loading screen or a jump of more than 25 m that lands within 20 m of a waypoint from the GW2 API. The distance is the straight line from where you stood. The cost uses the community formula from the GW2 wiki (level and distance), WvW and PvP are free. Loading time is how long MumbleLink stopped updating.'), ('Other travel', "Landing in your home instance, a map change that puts you within 150 m of where you were or at the map's edge (map portal), a map of the type instance, and everything else that changes the map is a pass, portal scroll or tome."), ('Movement skills', "GW2 doesn't say which skill you used. A blink is an instant jump of 4 to 45 m without a loading screen. A dodge, leap or dash is 0.15 to 1.5 s clearly faster than your speed of the two seconds before. Under 9.5 m counts as dodge-sized."), ('Jumps', 'A rise of 0.6 to 3.5 m on foot, up to 40 m on a mount, that comes back down.'), ('Falls and deaths', 'A fall starts when you drop faster than 6 m/s on foot and is measured from where the drop began to where you land. With RealTime API, downs and deaths are exact. Without it, a death after a fall means you landed, never moved again and respawned on the same map.'), ('Days and sessions', 'Play time counts while a character is in a map. A session ends after three minutes away from the game.'), ('Lifetime estimate', 'After 30 days, your tracked pace per hour played times the played time the GW2 API reports for each character.')]
+HOW = [('Distance', "Your position comes from MumbleLink ten times a second and the path between the points is added up. On foot and on ground mounts only the distance across the ground counts, so jumping on the spot or falling adds nothing. Flying, gliding and swimming count height too. Jumps faster than 130 m/s are teleports and don't count, neither does anything during a loading screen."), ('Mounts', "MumbleLink says which mount you're on. A mount-up is a change from none to a mount, a swap one mount to another, a mid-air dismount a fall or glide that starts within 2.5 s after getting off."), ('Gliding and swimming', 'With RealTime API in Nexus these come straight from the game. Without it, gliding is sinking at an even 2.6 to 3.1 m/s for two seconds, the fixed rate of the glider, and swimming is being more than 0.9 m below sea level or below a lake you marked.'), ('Speeds', 'Averages count only the time you actually move. Top speed is the fastest full second. On foot and swimming it leaves out movement skills and falls, so it shows how fast you really run and swim.'), ('Speed boosts', 'Steady stretches on level ground are compared to the base run speed of 7.47 m/s (294 units/s). About +25% counts as a signet or trait, +33% as swiftness, +100% as superspeed, slower as slowed. Swimming is shown in 10% steps above the base.'), ('Waypoints', 'A loading screen or a jump of more than 25 m that lands within 20 m of a waypoint from the GW2 API. The distance is the straight line from where you stood. The cost uses the community formula from the GW2 wiki (level and distance), WvW and PvP are free. Loading time is how long MumbleLink stopped updating.'), ('Other travel', "Landing in your home instance, a map change that puts you within 150 m of where you were or at the map's edge (map portal), a map of the type instance, and everything else that changes the map is a pass, portal scroll or tome."), ('Movement skills', "GW2 doesn't say which skill you used. A blink is an instant jump of 4 to 45 m without a loading screen. A dodge, leap or dash is 0.15 to 1.5 s clearly faster than your speed of the two seconds before. Under 9.5 m counts as dodge-sized."), ('Jumps', 'A rise of 0.6 to 3.5 m on foot, up to 40 m on a mount, that comes back down. Air time runs from take-off to landing.'), ('Falls and deaths', 'A fall starts when you drop faster than 6 m/s on foot and is measured from where the drop began to where you land. With RealTime API, downs and deaths are exact. Without it, a death after a fall means you landed, never moved again and respawned on the same map.'), ('Days and sessions', 'Play time counts while a character is in a map. A session ends after three minutes away from the game.'), ('Lifetime estimate', 'After 30 days, your tracked pace per hour played times the played time the GW2 API reports for each character.')]
 
 
 def tab_how():

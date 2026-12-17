@@ -55,6 +55,7 @@ DETECT = dict(
     run_base=7.47,            # m/s, GW2's 294 units/s on foot
     swim_base=7.47,           # m/s without swim-speed infusion (assumed, set yours after a swim without it)
 )
+AIRBORNE = {"glide", "swim", "griffon", "skyscale", "skimmer", "skiff"}   # height is part of moving there
 NO_FALL_DAMAGE = {"1596"}   # maps without fall damage (home instances); add more in config.toml [falls] maps
 FALL_START = 6.0            # m/s down = falling, gliding sinks at 2.9
 FALL_MIN = 3.0              # metres; smaller drops are steps and hops
@@ -479,6 +480,8 @@ class Collector:
         if d / gap > TELEPORT:
             self.window.clear()
             return 0.0
+        if s["mount"] not in AIRBORNE:
+            d = math.hypot(dx, dz)          # on the ground only distance across it counts: no jumps on the spot, no falls
         moving = d / gap > MOVING
         if not moving:
             if self.still_since is None:
@@ -721,13 +724,28 @@ class Collector:
         if h:
             h["apex"] = max(h["apex"], y)
             limit = 3.5 if h["mount"] == "foot" else 40.0
-            if s["mount"] != h["mount"] or t - h["t"] > 4 or h["apex"] - h["y0"] > limit:
-                self.hop = None
-            elif y < h["apex"] - 0.5:
-                if h["apex"] - h["y0"] >= 0.6:
-                    c.setdefault("hops", {})[h["mount"]] = c.get("hops", {}).get(h["mount"], 0) + 1
-                    day["hops"] = day.get("hops", 0) + 1
-                self.hop = None
+            if not h.get("counted"):
+                if s["mount"] != h["mount"] or t - h["t"] > 4 or h["apex"] - h["y0"] > limit:
+                    self.hop = None
+                elif y < h["apex"] - 0.5:
+                    if h["apex"] - h["y0"] >= 0.6:
+                        m = h["mount"]
+                        c.setdefault("hops", {})[m] = c.get("hops", {}).get(m, 0) + 1
+                        day["hops"] = day.get("hops", 0) + 1
+                        high = round(h["apex"] - h["y0"], 2)
+                        if high > c.setdefault("jump_max", {}).get(m, 0):
+                            c["jump_max"][m] = high
+                        h["counted"] = True     # now wait for the landing, for the air time
+                    else:
+                        self.hop = None
+            else:
+                landed = abs(y - h["lasty"]) < 0.02 or y <= h["y0"] + 0.1
+                if landed or s["mount"] != h["mount"] or t - h["t"] > 4:
+                    air = c.setdefault("airtime", {})
+                    air[h["mount"]] = round(air.get(h["mount"], 0.0) + (t - h["t"]), 2)
+                    self.hop = None
+            if self.hop:
+                h["lasty"] = y
             return
         old = [x for x in hb if t - x[0] >= 0.25]
         mid = [x for x in hb if 0.1 <= t - x[0] < 0.25]
@@ -737,7 +755,7 @@ class Collector:
         now_v = (y - mid[-1][1][1]) / max(t - mid[-1][0], 0.05)
         lvl = surface(self.water, s["map_id"], s["pos"][0], s["pos"][2])
         if before <= 0.8 and now_v > 2.5 and (lvl is None or y > lvl - 0.5):
-            self.hop = {"t": t, "y0": mid[-1][1][1], "apex": y, "mount": s["mount"]}
+            self.hop = {"t": t, "y0": mid[-1][1][1], "apex": y, "mount": s["mount"], "lasty": y}
 
     def read_rt(self):
         """character state flags the Nexus addon writes from RTAPI, or None (no addon, no RTAPI, stale)"""
