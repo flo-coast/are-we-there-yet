@@ -53,7 +53,7 @@ struct Tab {
 };
 std::vector<Tab> tabs;
 CRITICAL_SECTION uiLock;                        // tabs: written by the worker in standalone mode
-volatile bool companion = true;                 // the Linux tracker writes ui.txt: show that, track nothing
+volatile bool companion = true;                 // the Linux tracker writes ui.txt: show that, keep tracking on our own in the background
 std::string who;                                // character filter, "" = all
 std::vector<std::string> charNames;
 HANDLE netThread = nullptr;
@@ -435,7 +435,7 @@ void buildTabs() {
 
 DWORD WINAPI net(LPVOID) {                              // GW2 API lookups never block the sampling
     while (running) {
-        if (!companion) tracker.background();
+        tracker.background();
         for (int i = 0; i < 150 && running; ++i) Sleep(100);
     }
     return 0;
@@ -459,26 +459,18 @@ DWORD WINAPI writer(LPVOID) {
                 fresh = b.QuadPart > a.QuadPart && (b.QuadPart - a.QuadPart) / 10000000ULL < 15;
             }
             if (fresh != companion) {
-                if (fresh) {                             // handing over to the Linux tracker: keep what was tracked since the last save
-                    EnterCriticalSection(&tracker.lock);
-                    tracker.save();
-                    LeaveCriticalSection(&tracker.lock);
-                    lastSave = t;
-                }
                 companion = fresh;
                 uiStamp = FILETIME{};
                 lastBuild = -9;
             }
         }
-        if (!companion) {
-            tracker.sample(readMumble());
-            if (t - lastBuild > 2.0) { lastBuild = t; buildTabs(); }
-            if (t - lastSave > 30.0) {
-                lastSave = t;
-                EnterCriticalSection(&tracker.lock);
-                tracker.save();
-                LeaveCriticalSection(&tracker.lock);
-            }
+        tracker.sample(readMumble());                    // always: next to the Linux tracker this is a second count to compare
+        if (!companion && t - lastBuild > 2.0) { lastBuild = t; buildTabs(); }
+        if (t - lastSave > 30.0) {
+            lastSave = t;
+            EnterCriticalSection(&tracker.lock);
+            tracker.save();
+            LeaveCriticalSection(&tracker.lock);
         }
         RealTimeData* r = rt;
         char buf[96];
@@ -540,11 +532,9 @@ void unload() {
         CloseHandle(netThread);
         netThread = nullptr;
     }
-    if (!companion) {
-        EnterCriticalSection(&tracker.lock);
-        tracker.save();
-        LeaveCriticalSection(&tracker.lock);
-    }
+    EnterCriticalSection(&tracker.lock);
+    tracker.save();
+    LeaveCriticalSection(&tracker.lock);
     api->QuickAccess_Remove("QA_AWTY");
     api->InputBinds_Deregister(KB_TOGGLE);
     api->InputBinds_Deregister(KB_MINI);
