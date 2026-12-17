@@ -1234,7 +1234,7 @@ def classify_jump(j, home):
             near = None
     out = {"map": ti.get("name", ""), "inches": round(inches) if inches is not None else None,
            "metres": round(inches * INCH, 1) if inches is not None else None, "free": False, "dest": ti.get("name", "")}
-    if fm == tm and j["gap"] < 1.0:
+    if fm == tm and j["gap"] < 1.0 and math.dist(j["from"][1:], j["to"][1:]) < 150:
         out["kind"] = "skill teleport"                       # blink, portal, shadowstep: no loading screen
         out["dest"] = "same map"
     elif tm in home:
