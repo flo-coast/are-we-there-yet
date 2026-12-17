@@ -7,6 +7,7 @@
 #   gw2-distance [summary]     overall, today, mounts, game modes, speeds, characters
 #   gw2-distance chars|maps|speeds|records|estimate [--now]|live
 #   gw2-distance waypoints     waypoint uses, teleported distance, estimated costs
+#   gw2-distance falls         falls by height, landings, deaths after a fall
 #   gw2-distance heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
 #   gw2-distance probe         live view of the glide/swim detection, for tuning [detect] in config.toml
 #   gw2-distance water here [radius]|none|reset|list    lakes above sea level, maps without sea
@@ -49,6 +50,9 @@ DETECT = dict(
     run_base=7.47,            # m/s, GW2's 294 units/s on foot
     swim_base=7.47,           # m/s without swim-speed infusion (assumed, set yours after a swim without it)
 )
+NO_FALL_DAMAGE = {"1596"}   # maps without fall damage (home instances); add more in config.toml [falls] maps
+FALL_START = 6.0            # m/s down = falling, gliding sinks at 2.9
+FALL_MIN = 3.0              # metres; smaller drops are steps and hops
 TIERS = [(0.9, "slowed"), (1.1, "normal"), (1.29, "+25%"), (1.42, "swiftness +33%"), (1.85, "other boost"),
          (9e9, "superspeed")]
 
@@ -308,7 +312,14 @@ class Collector:
         self.heat_at = time.monotonic()
         self.water, self.water_mtime, self.water_at = {}, None, -99.0
         self.last_state = "foot"
+        self.no_fall = set(NO_FALL_DAMAGE)
+        try:
+            self.no_fall |= {str(m) for m in tomllib.load(open(CONFIGS[0], "rb")).get("falls", {}).get("maps", [])}
+        except (OSError, ValueError):
+            pass
         self.seen = None                    # (char, map, map_type, pos, t) of the last raw sample
+        self.fall = None                    # running fall: {top, t, char, map}
+        self.fall_watch = None              # after a landing: {pos, rec, t}; a respawn while still = death
 
     @staticmethod
     def load_heat():
@@ -355,6 +366,7 @@ class Collector:
             self.history.append((t0, raw))
             self.last_state = state
             v = self.step(dict(raw, mount=state), t0)
+            self.track_fall(state, raw, t0)
             if state in ("foot", "swim") and 0 < gap < 0.5:
                 sv = steady_speed(whole, flat=state == "foot")
                 if sv:
@@ -467,9 +479,54 @@ class Collector:
             rec["session"] = {"m": round(self.session["m"], 1), "char": s["char"], "when": now_iso()}
         return d / gap
 
+    def track_fall(self, state, raw, t):
+        """falls from the booked samples: start at 6 m/s down, end on ground, in water, or caught by wings/mount"""
+        recent = [x for x in self.history if x[0] >= t - 0.4]
+        vz = 0.0
+        if len(recent) >= 3 and recent[-1][0] > recent[0][0]:
+            vz = (recent[-1][1]["pos"][1] - recent[0][1]["pos"][1]) / (recent[-1][0] - recent[0][0])
+        y = raw["pos"][1]
+        f = self.fall
+        if f and (f["char"], f["map"]) != (raw["char"], raw["map_id"]):
+            f = self.fall = None
+        if f is None:
+            if state == "foot" and vz < -FALL_START:
+                top = max(x[1]["pos"][1] for x in self.history if x[0] >= t - 3)   # where the drop began
+                self.fall = {"top": top, "t": t, "char": raw["char"], "map": raw["map_id"], "low": y}
+            return
+        f["low"] = min(f["low"], y)
+        if state == "foot" and vz < -5.0:
+            return                              # still falling; slopes and stairs sink slower
+        how = "ground" if state == "foot" else "water" if state == "swim" else "caught"
+        h = f["top"] - (y if how != "caught" else f["low"])
+        self.fall = None
+        if h < FALL_MIN:
+            return
+        mid = str(raw["map_id"])
+        rec = {"when": now_iso(), "char": raw["char"], "map": mid, "m": round(h, 1), "end": how,
+               "secs": round(t - f["t"], 1), "no_damage": mid in self.no_fall}
+        self.st.setdefault("falls", []).append(rec)
+        if how == "ground" and not rec["no_damage"]:
+            self.fall_watch = {"pos": raw["pos"], "rec": rec, "t": t, "moved": False}
+
     def note_jump(self, s, t):
         """log map changes and in-map jumps; `waypoints` decides later which of them were waypoints"""
         old, self.seen = self.seen, (s["char"], s["map_id"], s["map_type"], s["pos"], t)
+        w = self.fall_watch
+        if w:
+            if s["char"] != w["rec"]["char"] or t - w["t"] > 900:
+                self.fall_watch = w = None
+            elif s["mount"] != "foot":
+                self.fall_watch = w = None      # mounted up: alive
+            elif str(s["map_id"]) == w["rec"]["map"] and math.dist(s["pos"], w["pos"]) <= 1.5:
+                pass                            # lying still: dead, downed, or just standing
+            elif old and old[1] == s["map_id"] and math.dist(old[3], s["pos"]) < 25 and t - old[4] < 1:
+                self.fall_watch = w = None      # walked away: survived
+        if w and old and old[1] != s["map_id"]:
+            self.fall_watch = w = None          # left the map (portal, login): not a respawn
+        if w and old and math.dist(old[3], s["pos"]) > 25:
+            w["rec"]["died"] = True             # respawned at a waypoint of this map without moving first
+            self.fall_watch = None
         if not old or old[0] != s["char"] or t - old[4] > 180:
             return
         gap = t - old[4]
@@ -1105,6 +1162,36 @@ def cmd_waypoints(st, args):
     print("\nCosts use the wiki's level × distance fit, without guild or other discounts, so expect a few copper off.")
 
 
+def cmd_falls(st, args):
+    falls = st.get("falls", [])
+    if not falls:
+        print("No falls recorded yet (drops of 3 m or more on foot).")
+        return
+    names = st.get("map_names", {})
+    ground = [f for f in falls if f["end"] == "ground"]
+    hurt = [f for f in ground if not f["no_damage"]]
+    deaths = [f for f in falls if f.get("died")]
+    print(f"Falls              {len(falls)}   total {fmt(sum(f['m'] for f in falls))}")
+    print(f"  landed on ground {len(ground)}   in water {sum(f['end'] == 'water' for f in falls)}"
+          f"   caught by glider or mount {sum(f['end'] == 'caught' for f in falls)}")
+    print(f"  maps with fall damage {len(hurt)},  without (home instance etc.) {len(ground) - len(hurt)}")
+    print(f"Deaths after a fall {len(deaths)}")
+    big = max(falls, key=lambda f: f["m"])
+    print(f"Biggest fall       {fmt(big['m'])}  {big['char']}, {names.get(big['map']) or 'map ' + big['map']}, "
+          f"{big['end']}{', died' if big.get('died') else ''}")
+    print("\nHeight of ground landings on maps with fall damage")
+    bands = [(5, "3-5 m"), (10, "5-10 m"), (20, "10-20 m"), (40, "20-40 m"), (80, "40-80 m"), (9e9, "80 m +")]
+    cnt = collections.Counter(next(n for lim, n in bands if f["m"] < lim) for f in hurt)
+    dead = collections.Counter(next(n for lim, n in bands if f["m"] < lim) for f in hurt if f.get("died"))
+    for _, n in bands:
+        if cnt[n]:
+            print(f"  {n:<8} {cnt[n]:>4}" + (f"   {dead[n]} died" if dead[n] else ""))
+    for ch, k in collections.Counter(f["char"] for f in deaths).most_common():
+        print(f"  {ch} died from falls {k}×")
+    print("\nGW2 shares no health data, so damage itself isn't known. A death counts when you land, never move "
+          "again and respawn somewhere else.")
+
+
 def main():
     global UNIT, UNIT_NAME
     args = sys.argv[1:]
@@ -1119,7 +1206,7 @@ def main():
         return
     fn = {"summary": cmd_summary, "chars": cmd_chars, "speeds": cmd_speeds, "maps": cmd_maps,
           "records": cmd_records, "estimate": cmd_estimate, "live": cmd_live,
-          "heatmap": cmd_heatmap, "waypoints": cmd_waypoints, "probe": cmd_probe, "water": cmd_water}.get(cmd)
+          "heatmap": cmd_heatmap, "waypoints": cmd_waypoints, "falls": cmd_falls, "probe": cmd_probe, "water": cmd_water}.get(cmd)
     if not fn:
         print(open(__file__).read().split("\nimport")[0].replace("# ", "").replace("#", ""))
         sys.exit(1)
