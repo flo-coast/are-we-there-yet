@@ -459,6 +459,12 @@ DWORD WINAPI writer(LPVOID) {
                 fresh = b.QuadPart > a.QuadPart && (b.QuadPart - a.QuadPart) / 10000000ULL < 15;
             }
             if (fresh != companion) {
+                if (fresh) {                             // handing over to the Linux tracker: keep what was tracked since the last save
+                    EnterCriticalSection(&tracker.lock);
+                    tracker.save();
+                    LeaveCriticalSection(&tracker.lock);
+                    lastSave = t;
+                }
                 companion = fresh;
                 uiStamp = FILETIME{};
                 lastBuild = -9;
