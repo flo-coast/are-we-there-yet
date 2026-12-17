@@ -6,6 +6,9 @@
 #   gw2-distance daemon        collect (runs as a user service, idles while GW2 isn't running)
 #   gw2-distance [summary]     overall, today, mounts, game modes, speeds, characters
 #   gw2-distance chars|maps|speeds|records|estimate [--now]|live
+#   gw2-distance heatmap [map name|id|all] [--kind foot,mount,glide,swim] [--open]
+#   gw2-distance probe         live view of the glide/swim detection, for tuning [detect] in config.toml
+#   gw2-distance water here [radius]|none|reset|list    lakes above sea level, maps without sea
 #   --units game               show game units (1 unit = 1 inch) instead of metres
 import collections, datetime as dt, json, math, os, signal, struct, sys, threading, time
 import tomllib, urllib.request
@@ -26,6 +29,89 @@ MOVING = 0.3          # m/s; slower counts as standing
 ESTIMATE_DAYS = 30
 UNIT = 1.0            # metres per shown unit, set by --units
 UNIT_NAME = "m"
+HEAT = os.path.join(os.path.dirname(DATA), "heat.json")
+WATER = f"{HOME}/.config/gw2-distance/water.json"
+CACHE = f"{HOME}/.cache/gw2-distance"
+PICS = f"{HOME}/Pictures/gw2-distance"
+CELL = 10.0           # heatmap cell, metres
+# Glide and swim are guessed from movement, MumbleLink has no flag for them. Tune in config.toml
+# [detect] after watching `gw2-distance probe` in game.
+DETECT = dict(
+    half_window=1.0,          # seconds before and after a sample that decide its state
+    glide_min_h=4.0,          # m/s forward
+    glide_sink_min=0.7,       # m/s down, slower is walking/standing
+    glide_sink_max=5.5,       # m/s down, faster is falling
+    glide_sink_std=0.35,      # gliding sinks evenly, terrain is bumpy
+    updraft_rise=1.5,         # m/s up for 2 s on foot = updraft or ley line
+    sea_level=0.0,            # y of the open water surface in most maps
+    swim_below=0.9,           # metres below the surface = swimming
+)
+
+
+def load_detect():
+    for p in CONFIGS[:1]:
+        try:
+            DETECT.update({k: float(v) for k, v in tomllib.load(open(p, "rb")).get("detect", {}).items()
+                           if k in DETECT})
+        except (OSError, ValueError):
+            pass
+
+
+def load_water():
+    """{map id: [[x, z, surface y, radius], ...]} or a map id: "none" (no sea in that map)"""
+    try:
+        return json.load(open(WATER))
+    except (OSError, ValueError):
+        return {}
+
+
+def surface(water, map_id, x, z):
+    spots = water.get(str(map_id))
+    if spots == "none":
+        spots, sea = [], None
+    else:
+        sea = DETECT["sea_level"]
+    best = None
+    for sx, sz, sy, r in spots or []:
+        dd = math.hypot(x - sx, z - sz)
+        if dd <= r and (best is None or dd < best[0]):
+            best = (dd, sy)
+    return best[1] if best else sea
+
+
+def classify(win, i, water):
+    """state of win[i]: its mount, or swim / glide / foot, from the samples around it"""
+    s = win[i][1]
+    if s["mount"] != "foot":
+        return s["mount"]
+    x, y, z = s["pos"]
+    lvl = surface(water, s["map_id"], x, z)
+    if lvl is not None and y < lvl - DETECT["swim_below"]:
+        return "swim"
+    vh, vz = [], []
+    for (t0, a), (t1, b) in zip(win, win[1:]):
+        gap = t1 - t0
+        if gap <= 0 or a["mount"] != "foot":
+            continue
+        dx, dy, dz = (p - q for p, q in zip(b["pos"], a["pos"]))
+        if math.sqrt(dx * dx + dy * dy + dz * dz) / gap > TELEPORT:
+            return "foot"
+        vh.append(math.hypot(dx, dz) / gap)
+        vz.append(dy / gap)
+    if len(vz) < 12:
+        return "foot"
+    mh, mz = sum(vh) / len(vh), sum(vz) / len(vz)
+    sd = math.sqrt(sum((v - mz) ** 2 for v in vz) / len(vz))
+    if mh >= DETECT["glide_min_h"] and DETECT["glide_sink_min"] <= -mz <= DETECT["glide_sink_max"] \
+            and sd <= DETECT["glide_sink_std"]:
+        return "glide"
+    if mz >= DETECT["updraft_rise"] and min(vz) > 0:
+        return "glide"
+    return "foot"
+
+
+def heat_kind(state):
+    return state if state in ("foot", "glide", "swim") else "mount"
 
 
 # ---------------------------------------------------------------- MumbleLink
@@ -176,6 +262,61 @@ class Collector:
         self.still_since = None
         self.session = {"start": None, "m": 0.0, "char": ""}
         self.dirty_at = time.monotonic()
+        self.history = collections.deque()  # booked samples, the 'before' half of the window
+        self.pending = collections.deque()  # (t, state) not yet booked, waiting for the samples after them
+        self.heat = self.load_heat()
+        self.heat_at = time.monotonic()
+        self.water, self.water_mtime, self.water_at = {}, None, -99.0
+        self.last_state = "foot"
+
+    @staticmethod
+    def load_heat():
+        try:
+            return json.load(open(HEAT))
+        except (OSError, ValueError):
+            return {}
+
+    def save_heat(self):
+        os.makedirs(os.path.dirname(HEAT), exist_ok=True)
+        with open(HEAT + ".part", "w") as f:
+            json.dump(self.heat, f, separators=(",", ":"))
+        os.replace(HEAT + ".part", HEAT)
+
+    def check_water(self, t):
+        if t - self.water_at < 10:
+            return
+        self.water_at = t
+        try:
+            m = os.path.getmtime(WATER)
+        except OSError:
+            m = None
+        if m != self.water_mtime:
+            self.water, self.water_mtime = load_water(), m
+
+    def feed(self, s, t):
+        """queue a raw sample, book every queued one whose surroundings are known; s None = flush"""
+        if s is not None and self.pending:
+            last = self.pending[-1][1]
+            if (last["char"], last["map_id"]) != (s["char"], s["map_id"]):
+                self.feed(None, t)
+        if s is not None:
+            self.pending.append((t, s))
+        h = DETECT["half_window"]
+        v = 0.0
+        while self.pending and (s is None or t - self.pending[0][0] >= h):
+            t0 = self.pending[0][0]
+            win = [x for x in self.pending if x[0] <= t0 + h]
+            past = [x for x in self.history if x[0] >= t0 - h]
+            state = classify(past + win, len(past), self.water)
+            t0, raw = self.pending.popleft()
+            self.history.append((t0, raw))
+            self.last_state = state
+            v = self.step(dict(raw, mount=state), t0)
+        while self.history and self.history[0][0] < t - 2 * h - 1:
+            self.history.popleft()
+        if s is None:
+            self.history.clear()
+        return v
 
     def api_loop(self):
         while True:
@@ -251,6 +392,16 @@ class Collector:
                 c["commander"] += d
             self.stretch += d
             self.session["m"] += d
+            hk = heat_kind(s["mount"])
+            cell = f"{int(s['pos'][0] // CELL)},{int(s['pos'][2] // CELL)}"
+            cells = self.heat.setdefault(mid, {}).setdefault(hk, {})
+            cells[cell] = round(cells.get(cell, 0.0) + d, 1)
+            if s["mount"] == "swim":
+                lvl = surface(self.water, s["map_id"], s["pos"][0], s["pos"][2]) or 0.0
+                depth = lvl - s["pos"][1]
+                if depth > self.st["records"].get("dive", {}).get("m", 0):
+                    self.st["records"]["dive"] = {"m": round(depth, 1), "char": s["char"], "when": now_iso(),
+                                                  "map": mid}
         self.window.append((t, d))
         while self.window and t - self.window[0][0] > 1.0:
             self.window.popleft()
@@ -271,7 +422,7 @@ class Collector:
             os.makedirs(os.path.dirname(LIVE), exist_ok=True)
             out = {"t": time.time(), "playing": bool(s)}
             if s:
-                out.update(char=s["char"], mount=s["mount"], combat=s["combat"], speed=round(v, 2),
+                out.update(char=s["char"], map_id=s["map_id"], mount=self.last_state, combat=s["combat"], speed=round(v, 2),
                            session_m=round(self.session["m"], 1), today_m=round(self.st["days"].get(today(), 0), 1))
             with open(LIVE + ".part", "w") as f:
                 json.dump(out, f)
@@ -280,6 +431,7 @@ class Collector:
             pass
 
     def run(self):
+        load_detect()
         threading.Thread(target=self.api_loop, daemon=True).start()
         stop = threading.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -289,6 +441,9 @@ class Collector:
             s = self.link.read()
             t = time.monotonic()
             if s is None:
+                if self.pending:
+                    with self.lock:
+                        self.feed(None, t)
                 self.prev = None
                 if self.session["char"]:
                     self.session = {"start": None, "m": 0.0, "char": ""}
@@ -297,8 +452,9 @@ class Collector:
                     last_live = t
                 stop.wait(5 if self.link.mem is None else 0.5)
                 continue
+            self.check_water(t)
             with self.lock:
-                speeds.append(self.step(s, t))
+                speeds.append(self.feed(s, t))
             if t - last_live > 1:
                 self.write_live(s, sum(speeds) / len(speeds))
                 last_live = t
@@ -306,9 +462,15 @@ class Collector:
                 with self.lock:
                     save(self.st)
                 self.dirty_at = t
+            if t - self.heat_at > 120:
+                with self.lock:
+                    self.save_heat()
+                self.heat_at = t
             stop.wait(RATE)
         with self.lock:
+            self.feed(None, time.monotonic())
             save(self.st)
+            self.save_heat()
         self.write_live(None, 0)
 
 
@@ -483,6 +645,9 @@ def cmd_records(st, args):
     best = max(((v, k, n) for n, c in st["chars"].items() for k, v in c["top"].items()), default=None)
     if best:
         print(f"Fastest              {speed(best[0], 1):>10}  {best[2]} on {best[1]}")
+    if "dive" in rec:
+        r = rec["dive"]
+        print(f"Deepest dive         {fmt(r['m']):>10}  {r['char']}, {st.get('map_names', {}).get(r['map'], 'map ' + r['map'])}")
     climb = max(st["chars"].items(), key=lambda kv: kv[1]["climb"], default=None)
     if climb:
         print(f"Most climbed         {fmt(climb[1]['climb']):>10}  {climb[0]}")
@@ -528,6 +693,224 @@ def cmd_live(st, args):
         print()
 
 
+# ---------------------------------------------------------------- heatmap
+
+BASE_ZOOM = {1: 7, 2: 6}          # zoom level whose pixels are the continent coordinates
+COLORS = {"foot": (255, 176, 0), "mount": (255, 70, 230), "glide": (60, 225, 255), "swim": (70, 110, 255)}
+
+
+def cached_json(path, url):
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        d = api_get(url)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        json.dump(d, open(path, "w"))
+        return d
+
+
+def tile(cont, floor, z, x, y):
+    from PIL import Image
+    p = f"{CACHE}/tiles/{cont}/{floor}/{z}/{x}_{y}.jpg"
+    if not os.path.exists(p):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        try:
+            req = urllib.request.Request(f"https://tiles.guildwars2.com/{cont}/{floor}/{z}/{x}/{y}.jpg",
+                                         headers={"User-Agent": "gw2-distance"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                open(p, "wb").write(r.read())
+        except Exception:
+            return None
+    try:
+        return Image.open(p).convert("RGB")
+    except OSError:
+        return None
+
+
+def render_heat(mid, heat, kinds, name):
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    info = cached_json(f"{CACHE}/maps/{mid}.json", f"maps/{mid}")
+    cont = info["continent_id"]
+    (mx0, my0), (mx1, my1) = info["map_rect"]
+    (cx0, cy0), (cx1, cy1) = info["continent_rect"]
+    base = BASE_ZOOM.get(cont, 7)
+    z = base
+    while z > 0 and (cx1 - cx0) / 2 ** (base - z) > 2600:
+        z -= 1
+    f = 2 ** (base - z)                                   # continent units per output pixel
+    w, h = int((cx1 - cx0) / f), int((cy1 - cy0) / f)
+    img = Image.new("RGB", (w, h), (20, 20, 24))
+    tx0, ty0 = int(cx0 / f // 256), int(cy0 / f // 256)
+    tx1, ty1 = int(cx1 / f // 256), int(cy1 / f // 256)
+    got = 0
+    for tx in range(tx0, tx1 + 1):
+        for ty in range(ty0, ty1 + 1):
+            t = tile(cont, info.get("default_floor", 1), z, tx, ty)
+            if t:
+                img.paste(t, (int(tx * 256 - cx0 / f), int(ty * 256 - cy0 / f)))
+                got += 1
+    img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), 0.45)
+    sx = (cx1 - cx0) / (mx1 - mx0) / f                    # output px per map inch
+    sy = (cy1 - cy0) / (my1 - my0) / f
+    r = max(2, CELL / 0.0254 * sx * 0.75)
+    top = max((v for k in kinds for v in heat.get(k, {}).values()), default=1)
+    totals = {}
+    for k in kinds:
+        cells = heat.get(k, {})
+        totals[k] = sum(cells.values())
+        if not cells:
+            continue
+        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        dr = ImageDraw.Draw(layer)
+        for key, m in cells.items():
+            gx, gz = map(int, key.split(","))
+            ix = ((gx + 0.5) * CELL / 0.0254 - mx0) * sx
+            iy = (my1 - (gz + 0.5) * CELL / 0.0254) * sy
+            a = int(90 + 165 * math.log1p(m) / math.log1p(top))
+            dr.ellipse((ix - r, iy - r, ix + r, iy + r), fill=COLORS[k] + (a,))
+        glow = layer.filter(ImageFilter.GaussianBlur(r * 1.5))
+        img.paste(glow, (0, 0), glow)
+        img.paste(layer, (0, 0), layer)
+    dr = ImageDraw.Draw(img)
+    fs = max(16, w // 70)
+    font, big = ImageFont.load_default(size=fs), ImageFont.load_default(size=int(fs * 1.4))
+    y = 14
+    dr.text((16, y), name, fill=(255, 255, 255), font=big, stroke_width=2, stroke_fill=(0, 0, 0))
+    y += int(fs * 1.4) + 8
+    for k in kinds:
+        if totals.get(k):
+            dr.rectangle((16, y + fs * 0.2, 16 + fs * 0.7, y + fs * 0.9), fill=COLORS[k])
+            dr.text((16 + fs, y), f"{k}  {fmt(totals[k])}", fill=(240, 240, 240), font=font,
+                    stroke_width=2, stroke_fill=(0, 0, 0))
+            y += fs + 6
+    os.makedirs(PICS, exist_ok=True)
+    out = os.path.join(PICS, "heat-" + "".join(ch if ch.isalnum() else "-" for ch in name).strip("-").lower() + ".png")
+    img.save(out)
+    return out, got
+
+
+def cmd_heatmap(st, args):
+    heat = Collector.load_heat()
+    if not heat:
+        print("No heat data yet, play a bit with the daemon running.")
+        return
+    kinds = list(COLORS)
+    if "--kind" in args:
+        i = args.index("--kind")
+        kinds = [k for k in args[i + 1].split(",") if k in COLORS]
+        del args[i:i + 2]
+    opn = "--open" in args
+    args = [a for a in args if a != "--open"]
+    names = st.get("map_names", {})
+    size = {m: sum(sum(c.values()) for c in kk.values()) for m, kk in heat.items()}
+    if args and args[0] == "all":
+        pick = sorted(size, key=size.get, reverse=True)
+    elif args:
+        q = " ".join(args).lower()
+        pick = [m for m in heat if m == q or q in names.get(m, "").lower()]
+    else:
+        try:
+            live = json.load(open(LIVE))
+        except (OSError, ValueError):
+            live = {}
+        cur = str(live.get("map_id", "")) if live.get("playing") else ""
+        pick = [cur] if cur in heat else [max(size, key=size.get)]
+    if not pick:
+        print("No heat data for that map. Maps with data:")
+        for m in sorted(size, key=size.get, reverse=True):
+            print(f"  {names.get(m) or m:<40} {fmt(size[m]):>10}")
+        return
+    outs = []
+    for m in pick:
+        name = names.get(m) or f"map {m}"
+        try:
+            out, got = render_heat(m, heat[m], kinds, name)
+        except Exception as e:
+            print(f"{name}: failed ({type(e).__name__}: {e})")
+            continue
+        outs.append(out)
+        print(f"{name:<40} {out}" + ("" if got else "   (no map tiles, offline?)"))
+    if opn and outs:
+        import subprocess
+        subprocess.Popen(["gwenview", outs[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------- in-game helpers
+
+def cmd_probe(st, args):
+    """live view of what the detection sees, for tuning [detect]"""
+    load_detect()
+    link, win = Link(), collections.deque()
+    water = load_water()
+    h = DETECT["half_window"]
+    print("y = height, h/v = horizontal/vertical speed over 2 s, sd = how even the sinking is. Ctrl+C ends.")
+    try:
+        while True:
+            s = link.read()
+            t = time.monotonic()
+            if s is None:
+                print("\r\033[Knot in a map", end="", flush=True)
+                win.clear()
+                time.sleep(1)
+                continue
+            if win and win[-1][1]["map_id"] != s["map_id"]:
+                win.clear()
+            win.append((t, s))
+            while t - win[0][0] > 2 * h:
+                win.popleft()
+            mid = min(range(len(win)), key=lambda i: abs(win[i][0] - (t - h)))
+            state = classify(list(win), mid, water)
+            vs = [(b[1]["pos"][1] - a[1]["pos"][1]) / (b[0] - a[0]) for a, b in zip(win, list(win)[1:])]
+            hs = [math.hypot(b[1]["pos"][0] - a[1]["pos"][0], b[1]["pos"][2] - a[1]["pos"][2]) / (b[0] - a[0])
+                  for a, b in zip(win, list(win)[1:])]
+            mz = sum(vs) / len(vs) if vs else 0
+            sd = math.sqrt(sum((v - mz) ** 2 for v in vs) / len(vs)) if vs else 0
+            lvl = surface(water, s["map_id"], s["pos"][0], s["pos"][2])
+            print(f"\r\033[K{state:<13} y {s['pos'][1]:7.1f}  surface {'-' if lvl is None else f'{lvl:.1f}'}"
+                  f"  h {sum(hs) / len(hs) if hs else 0:5.1f}  v {mz:+5.1f}  sd {sd:4.2f}", end="", flush=True)
+            time.sleep(RATE)
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_water(st, args):
+    """water here [radius m] | water none | water reset | water list"""
+    water = load_water()
+    sub = args[0] if args else "list"
+    if sub == "list":
+        names = st.get("map_names", {})
+        if not water:
+            print("Only the default sea level is used. In game: stand with your feet at the waterline of a lake "
+                  "and run `gw2-distance water here 300`.")
+        for m, spots in water.items():
+            print(f"{names.get(m) or 'map ' + m}: " + ("no sea" if spots == "none" else
+                  ", ".join(f"surface {y:.1f} within {r:.0f} m" for _, _, y, r in spots)))
+        return
+    s = Link().read()
+    if s is None:
+        print("GW2 needs to run with a character in a map.")
+        return
+    m = str(s["map_id"])
+    if sub == "here":
+        r = float(args[1]) if len(args) > 1 else 300.0
+        spots = water.get(m)
+        spots = [] if spots in (None, "none") else spots
+        spots.append([round(s["pos"][0], 1), round(s["pos"][2], 1), round(s["pos"][1], 2), r])
+        water[m] = spots
+        print(f"water surface {s['pos'][1]:.1f} within {r:.0f} m saved for this map")
+    elif sub == "none":
+        water[m] = "none"
+        print("this map has no sea now, only spots added with `water here` count")
+    elif sub == "reset":
+        water.pop(m, None)
+        print("this map uses the default sea level again")
+    else:
+        print(cmd_water.__doc__)
+        return
+    os.makedirs(os.path.dirname(WATER), exist_ok=True)
+    json.dump(water, open(WATER, "w"), indent=1)
+
+
 def main():
     global UNIT, UNIT_NAME
     args = sys.argv[1:]
@@ -541,7 +924,8 @@ def main():
         Collector().run()
         return
     fn = {"summary": cmd_summary, "chars": cmd_chars, "speeds": cmd_speeds, "maps": cmd_maps,
-          "records": cmd_records, "estimate": cmd_estimate, "live": cmd_live}.get(cmd)
+          "records": cmd_records, "estimate": cmd_estimate, "live": cmd_live,
+          "heatmap": cmd_heatmap, "probe": cmd_probe, "water": cmd_water}.get(cmd)
     if not fn:
         print(open(__file__).read().split("\nimport")[0].replace("# ", "").replace("#", ""))
         sys.exit(1)
