@@ -64,7 +64,7 @@ awty probe      live view of the glide and swim detection
 
 ## Why
 
-I wanted to know how many kilometres my characters have actually walked across Tyria, and whether the skyscale really saves me time over the griffon. One number led to the next.
+I wanted to know how many kilometres my characters have actually walked across Tyria. One number led to the next.
 
 ## License
 
