@@ -822,7 +822,7 @@ class Collector:
                     with self.lock:
                         self.feed(None, t)
                 self.prev = None
-                if self.session["char"]:
+                if self.session["char"] and self.link.mem is None:     # GW2 closed, not a loading screen
                     self.session = {"start": None, "m": 0.0, "char": ""}
                 if t - last_live > 5:
                     self.write_live(None, 0)
